@@ -6,11 +6,16 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <RootNamespace>FastImageViewer.Desktop</RootNamespace>
     <AssemblyName>FastImageViewer</AssemblyName>
-    <Version>0.3.0</Version>
+    <Version>0.4.0</Version>
     <AssemblyTitle>Fast Image Viewer</AssemblyTitle>
     <Description>Linux and macOS build of Fast Image Viewer.</Description>
     <ApplicationIcon />
   </PropertyGroup>
+  <ItemGroup>
+    <!-- The headless regression suite drives internal window and resident-controller
+         plumbing directly; internals stay hidden from every other consumer. -->
+    <InternalsVisibleTo Include="FastImageViewer.Cross.Tests" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\core\FastImageViewer.Core.csproj" />
     <ProjectReference Include="..\imaging\FastImageViewer.Imaging.csproj" />

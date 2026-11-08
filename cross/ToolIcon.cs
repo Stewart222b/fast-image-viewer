@@ -7,7 +7,10 @@ namespace FastImageViewer.Desktop
     public sealed class ToolIcon : Control
     {
         private readonly string kind;
-        private readonly Pen pen;
+        private Pen pen;
+        public static readonly StyledProperty<IBrush> ForegroundProperty = AvaloniaProperty.Register<ToolIcon, IBrush>(nameof(Foreground), new SolidColorBrush(Color.FromRgb(65, 65, 65)));
+        public IBrush Foreground { get { return GetValue(ForegroundProperty); } set { SetValue(ForegroundProperty, value); } }
+        static ToolIcon() { AffectsRender<ToolIcon>(ForegroundProperty); }
 
         public ToolIcon(string kind)
         {
@@ -15,7 +18,15 @@ namespace FastImageViewer.Desktop
             Width = 16;
             Height = 16;
             IsHitTestVisible = false;
-            pen = new Pen(new SolidColorBrush(Color.FromRgb(65, 65, 65)), 1.25, null, PenLineCap.Round, PenLineJoin.Round);
+            pen = new Pen(Foreground, 1.25, null, PenLineCap.Round, PenLineJoin.Round);
+            this.Bind(ForegroundProperty, this.GetResourceObservable("Viewer.Icon"));
+        }
+
+        protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+        {
+            base.OnPropertyChanged(change);
+            if (change.Property == ForegroundProperty)
+                pen = new Pen(Foreground, 1.25, null, PenLineCap.Round, PenLineJoin.Round);
         }
 
         public override void Render(DrawingContext context)

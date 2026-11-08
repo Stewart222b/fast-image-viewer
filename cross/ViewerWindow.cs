@@ -9,12 +9,15 @@ using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Chrome;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Platform.Storage;
+using Avalonia.Styling;
 using FastImageViewer.Imaging;
 
 namespace FastImageViewer.Desktop
@@ -36,13 +39,30 @@ namespace FastImageViewer.Desktop
         private CancellationTokenSource loadCancellation;
         private int clipboardOperationId;
         private readonly SemaphoreSlim clipboardWriteGate = new SemaphoreSlim(1, 1);
-        private readonly string[] startupArgs;
-        private readonly SolidColorBrush activeBrush = Brush("#E1E1E1");
+        private readonly DesktopActivation activation;
+        private static string OpenShortcut { get { return RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "⌘O" : "Ctrl+O"; } }
+        private static string CopyShortcut { get { return RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "⌘C" : "Ctrl+C"; } }
+        private static string PasteShortcut { get { return RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "⌘V" : "Ctrl+V"; } }
+        private readonly DesktopThemePreference themePreference;
+        private readonly DesktopResidentPreference residentPreference;
+        private readonly List<MenuItem> residentItems = new List<MenuItem>();
+        private bool residentEnabled;
+        private bool openedInitialized;
+        private DesktopThemeMode themeMode;
+        private readonly Dictionary<DesktopThemeMode, List<MenuItem>> themeItems = new Dictionary<DesktopThemeMode, List<MenuItem>>();
+        private bool nativeGlass;
+        private MacTrackpadScroll macTrackpadScroll;
         private Border welcome;
         private Border message;
         private Border panel;
         private Control toolbar;
+        private Grid toolbarHost;
+        private Border toolbarTint;
+        private ImageToolbarBackdrop toolbarBackdrop;
         private Control statusBar;
+        private Grid statusHost;
+        private Border statusTint;
+        private ImageToolbarBackdrop statusBackdrop;
         private Button previous;
         private Button next;
         private Button fit;
@@ -65,17 +85,26 @@ namespace FastImageViewer.Desktop
         private bool syncingZoomText;
         private bool zoomTextDirty;
         private bool closed;
-        private bool fullscreen;
         private bool chromeHidden;
+        private WindowState fullscreenReturnState = WindowState.Normal;
         private string panelKind;
-        private WindowState savedState;
-        private PixelPoint savedPosition;
-        private double savedWidth;
-        private double savedHeight;
+        internal bool ResidentEnabled { get { return residentEnabled; } }
+        internal event Action<bool> ResidentPreferenceChanged;
+        internal event Action QuitRequested;
 
-        public ViewerWindow(string[] args, IViewerClipboard clipboard = null)
+        public ViewerWindow(string[] args, IViewerClipboard clipboard = null, DesktopThemePreference themePreference = null)
+            : this(new DesktopActivation(args), clipboard, themePreference)
         {
-            startupArgs = args ?? new string[0];
+        }
+
+        internal ViewerWindow(DesktopActivation activation, IViewerClipboard clipboard = null, DesktopThemePreference themePreference = null, DesktopResidentPreference residentPreference = null)
+        {
+            this.activation = activation ?? new DesktopActivation(null);
+            this.themePreference = themePreference ?? new DesktopThemePreference();
+            this.residentPreference = residentPreference;
+            residentEnabled = residentPreference != null && residentPreference.Load();
+            themeMode = this.themePreference.Load();
+            RequestedThemeVariant = ThemeVariantFor(themeMode);
             this.clipboard = clipboard ?? new SystemViewerClipboard(this);
             imageCache = new ImageLoadCache<Picture>(PictureLoader.Load,
                 image => (long)image.Pixels.RowBytes * image.Pixels.Height, image => image.Dispose());
@@ -85,7 +114,16 @@ namespace FastImageViewer.Desktop
             MinWidth = 700;
             MinHeight = 440;
             WindowStartupLocation = WindowStartupLocation.CenterScreen;
-            Background = Brush("#202020");
+            // macOS only makes the native window non-opaque when transparency is
+            // requested before the platform window is created, so this must stay
+            // in the constructor rather than in Opened.
+            if (OperatingSystem.IsMacOS())
+            {
+                TransparencyLevelHint = new[] { WindowTransparencyLevel.Transparent };
+                ExtendClientAreaToDecorationsHint = true;
+                ExtendClientAreaTitleBarHeightHint = 40;
+            }
+            BindResource(this, BackgroundProperty, "Canvas");
             FontFamily = new FontFamily("PingFang SC, Segoe UI, Microsoft YaHei UI, Noto Sans CJK SC, WenQuanYi Micro Hei, DejaVu Sans");
             FontSize = 12;
             UseLayoutRounding = true;
@@ -97,7 +135,18 @@ namespace FastImageViewer.Desktop
             Content = root;
 
             toolbar = BuildToolbar();
-            root.Children.Add(toolbar);
+            toolbarHost = new Grid { Height = 40, ClipToBounds = true };
+            // Blur kernels fade at their edges; an opaque underlay keeps those
+            // edge pixels sourced from this window rather than the desktop.
+            BindResource(toolbarHost, Panel.BackgroundProperty, "Canvas");
+            toolbarBackdrop = new ImageToolbarBackdrop(canvas);
+            toolbarBackdrop.Bind(ImageToolbarBackdrop.BaseBrushProperty, toolbarBackdrop.GetResourceObservable("Viewer.Canvas"));
+            toolbarTint = new Border { IsHitTestVisible = false };
+            BindResource(toolbarTint, Border.BackgroundProperty, "ToolbarTint");
+            toolbarHost.Children.Add(toolbarBackdrop);
+            toolbarHost.Children.Add(toolbarTint);
+            toolbarHost.Children.Add(toolbar);
+            root.Children.Add(toolbarHost);
 
             var stage = new Grid();
             stage.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1, GridUnitType.Star)));
@@ -109,7 +158,6 @@ namespace FastImageViewer.Desktop
             stage.Children.Add(welcome);
             message = new Border
             {
-                Background = Brush("#F3F3F3"),
                 Padding = new Thickness(18, 12),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
@@ -117,28 +165,40 @@ namespace FastImageViewer.Desktop
                 MaxWidth = 500,
                 Margin = new Thickness(16)
             };
+            BindResource(message, Border.BackgroundProperty, "Chrome");
             messageText.TextWrapping = TextWrapping.Wrap;
             messageText.TextAlignment = TextAlignment.Center;
             message.Child = messageText;
             stage.Children.Add(message);
             panel = new Border
             {
-                Background = Brush("#F3F3F3"),
-                BorderBrush = Brush("#D1D1D1"),
                 BorderThickness = new Thickness(1, 0, 0, 0),
                 Width = 300,
                 Padding = new Thickness(16, 12),
                 IsVisible = false
             };
+            BindResource(panel, Border.BackgroundProperty, "Chrome");
+            BindResource(panel, Border.BorderBrushProperty, "Border");
             panel.Child = new ScrollViewer { Content = panelBody, VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto };
             Grid.SetColumn(panel, 1);
             stage.Children.Add(panel);
 
             statusBar = BuildStatus();
-            Grid.SetRow(statusBar, 2);
-            root.Children.Add(statusBar);
+            statusHost = new Grid { Height = 40, ClipToBounds = true };
+            BindResource(statusHost, Panel.BackgroundProperty, "Canvas");
+            statusBackdrop = new ImageToolbarBackdrop(canvas, true);
+            statusBackdrop.Bind(ImageToolbarBackdrop.BaseBrushProperty, statusBackdrop.GetResourceObservable("Viewer.Canvas"));
+            statusTint = new Border { IsHitTestVisible = false };
+            BindResource(statusTint, Border.BackgroundProperty, "ToolbarTint");
+            statusHost.Children.Add(statusBackdrop);
+            statusHost.Children.Add(statusTint);
+            statusHost.Children.Add(statusBar);
+            Grid.SetRow(statusHost, 2);
+            root.Children.Add(statusHost);
 
             commandMenu = BuildCommandMenu();
+            UpdateThemeMenu();
+            ActualThemeVariantChanged += delegate { ApplyNativeTheme(); };
             canvas.ContextMenu = commandMenu;
             canvas.ViewChanged += UpdateViewStatus;
             canvas.Navigate += Navigate;
@@ -149,32 +209,76 @@ namespace FastImageViewer.Desktop
             AddHandler(DragDrop.DropEvent, OnDrop);
             Opened += delegate
             {
+                // Hide/Show raises Opened again. Glass, trackpad, and the startup
+                // file list must be installed only the first time.
+                if (!openedInitialized)
+                {
+                    openedInitialized = true;
+                    if (OperatingSystem.IsMacOS())
+                    {
+                        nativeGlass = MacNativeAppearance.TryApply(this);
+                        macTrackpadScroll = MacTrackpadScroll.Attach(this, canvas);
+                        // The native glass surface only composites when Avalonia also
+                        // drives the window blur path, so keep AcrylicBlur while the
+                        // glass view is installed. Without it the window stays opaque
+                        // and paints over the glass.
+                        TransparencyLevelHint = new[] { nativeGlass ? WindowTransparencyLevel.AcrylicBlur : WindowTransparencyLevel.None };
+                        ApplyThemeSurfaces();
+                        ApplyNativeTheme();
+                    }
+                    string[] initialFiles = this.activation.MarkWindowOpened();
+                    if (initialFiles.Length > 0) OpenPaths(initialFiles);
+                }
                 canvas.Focus();
-                if (startupArgs.Length > 0) OpenPaths(startupArgs);
             };
             Closed += delegate
             {
+                macTrackpadScroll?.Dispose();
+                macTrackpadScroll = null;
                 closed = true;
                 requestId++;
                 CancelLoad(); ReleaseImageLease(); imageCache.Dispose(); loaded = null;
                 clipboardImage?.Dispose();
                 canvas.ClearImage();
             };
+            ApplyThemeSurfaces();
             UpdateNavigation();
             UpdateViewStatus();
         }
 
+        public void QueueFileActivation(string[] paths)
+        {
+            if (closed) return;
+            string[] current = activation.QueueFileActivation(paths);
+            if (current == null) return;
+            if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
+            if (!IsVisible) Show();
+            Activate();
+            OpenPaths(current);
+        }
+
         private Control BuildToolbar()
         {
-            var bar = new Grid { Height = 40, Background = Brush("#F3F3F3") };
+            var bar = new Grid { Height = 40 };
+            BindResource(bar, Panel.BackgroundProperty, "Chrome");
+            if (OperatingSystem.IsMacOS())
+                WindowDecorationProperties.SetElementRole(bar, WindowDecorationsElementRole.TitleBar);
             bar.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
             bar.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1, GridUnitType.Star)));
             bar.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
-            var left = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
-            left.Children.Add(ToolButton("open", "打开图片  Ctrl+O", OpenFile));
+            var left = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Margin = new Thickness(OperatingSystem.IsMacOS() ? 94 : 6, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            if (OperatingSystem.IsMacOS())
+                WindowDecorationProperties.SetElementRole(left, WindowDecorationsElementRole.User);
+            left.Children.Add(ToolButton("open", "打开图片  " + OpenShortcut, OpenFile));
             var fileOptions = ToolButton("down", "文件菜单", delegate { });
             fileOptions.Width = 20;
             var fileMenu = new ContextMenu();
+            fileMenu.Classes.Add("viewerMenu");
             AddMenu(fileMenu, "打开图片…", OpenFile);
             AddMenu(fileMenu, "打开文件夹…", OpenFolder);
             fileOptions.Click += delegate { fileMenu.Open(fileOptions); };
@@ -192,6 +296,8 @@ namespace FastImageViewer.Desktop
             left.Children.Add(Divider());
             left.Children.Add(ToolButton("minus", "缩小  −", delegate { canvas.Zoom(1 / 1.18); }));
             zoomInput.Width = 74;
+            if (OperatingSystem.IsMacOS())
+                WindowDecorationProperties.SetElementRole(zoomInput, WindowDecorationsElementRole.User);
             zoomInput.Height = 26;
             zoomInput.FontSize = 12;
             zoomInput.TextAlignment = TextAlignment.Center;
@@ -208,11 +314,21 @@ namespace FastImageViewer.Desktop
             left.Children.Add(ToolButton("rotate", "顺时针旋转  R；反向旋转  Shift+R", delegate { Rotate(1); }));
             bar.Children.Add(left);
 
-            var right = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
+            var dragRegion = new Border { Background = Brushes.Transparent };
+            if (OperatingSystem.IsMacOS())
+                WindowDecorationProperties.SetElementRole(dragRegion, WindowDecorationsElementRole.TitleBar);
+            Grid.SetColumn(dragRegion, 1);
+            bar.Children.Add(dragRegion);
+
+            var right = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 10, 0) };
+            if (OperatingSystem.IsMacOS())
+                WindowDecorationProperties.SetElementRole(right, WindowDecorationsElementRole.User);
             right.Children.Add(ToolButton("info", "图片信息  I", delegate { TogglePanel("info"); }));
             right.Children.Add(ToolButton("fullscreen", "全屏 / 返回窗口  F11", ToggleFullscreen));
             Button more = null;
-            more = ToolButton("more", "更多操作", delegate { commandMenu.Open(more); });
+            more = ToolButton("more", "更多操作", delegate { more.ContextMenu.Open(more); });
+            // A ContextMenu can only open on its attached control; the canvas has its own.
+            more.ContextMenu = BuildCommandMenu();
             right.Children.Add(more);
             Grid.SetColumn(right, 2);
             bar.Children.Add(right);
@@ -221,13 +337,14 @@ namespace FastImageViewer.Desktop
 
         private Control BuildStatus()
         {
-            var bottom = new Grid { Height = 26, Background = Brush("#F3F3F3") };
+            var bottom = new Grid { Height = 40 };
+            BindResource(bottom, Panel.BackgroundProperty, "Chrome");
             bottom.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1, GridUnitType.Star)));
             bottom.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
             bottom.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
             bottom.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Auto));
             filename.VerticalAlignment = VerticalAlignment.Center;
-            filename.Margin = new Thickness(10, 0);
+            filename.Margin = new Thickness(10, 0, 8, 0);
             filename.TextTrimming = TextTrimming.CharacterEllipsis;
             bottom.Children.Add(filename);
             metadata.VerticalAlignment = VerticalAlignment.Center;
@@ -235,16 +352,18 @@ namespace FastImageViewer.Desktop
             metadata.TextTrimming = TextTrimming.CharacterEllipsis;
             Grid.SetColumn(metadata, 1);
             bottom.Children.Add(metadata);
-            displayMode.Height = 22;
+            displayMode.Height = 32;
             displayMode.MinWidth = 74;
             displayMode.VerticalAlignment = VerticalAlignment.Center;
-            displayMode.Margin = new Thickness(6, 0);
+            displayMode.HorizontalContentAlignment = HorizontalAlignment.Center;
+            displayMode.VerticalContentAlignment = VerticalAlignment.Center;
+            displayMode.Margin = new Thickness(4, 0);
             displayMode.Classes.Add("tool");
             displayMode.Click += delegate { SetDisplayMode(!canvas.PixelMode); };
             Grid.SetColumn(displayMode, 2);
             bottom.Children.Add(displayMode);
             counter.VerticalAlignment = VerticalAlignment.Center;
-            counter.Margin = new Thickness(10, 0, 12, 0);
+            counter.Margin = new Thickness(10, 0, 10, 0);
             Grid.SetColumn(counter, 3);
             bottom.Children.Add(counter);
             return bottom;
@@ -260,12 +379,12 @@ namespace FastImageViewer.Desktop
                 Content = "打开图片…",
                 Height = 30,
                 MinWidth = 106,
-                Foreground = Brush("#262626"),
-                Background = Brush("#F3F3F3"),
                 Margin = new Thickness(0, 16, 0, 0),
                 HorizontalAlignment = HorizontalAlignment.Center
             };
-            ToolTip.SetTip(open, "打开图片  Ctrl+O");
+            BindResource(open, Button.BackgroundProperty, "Chrome");
+            BindResource(open, Button.ForegroundProperty, "Text");
+            ToolTip.SetTip(open, "打开图片  " + OpenShortcut);
             open.Click += delegate { OpenFile(); };
             body.Children.Add(open);
             box.Child = body;
@@ -275,28 +394,33 @@ namespace FastImageViewer.Desktop
         private ContextMenu BuildCommandMenu()
         {
             var menu = new ContextMenu();
+            menu.Classes.Add("viewerMenu");
             AddMenu(menu, "打开图片", OpenFile);
             AddMenu(menu, "打开文件夹", OpenFolder);
-            AddMenu(menu, "粘贴图片    Ctrl+V", delegate { _ = PasteImage(); });
-            var copyImage = new MenuItem { Header = "复制图片    Ctrl+C", IsEnabled = canvas.HasImage };
+            AddMenu(menu, "粘贴图片", delegate { _ = PasteImage(); }, PasteShortcut);
+            var copyImage = MenuItem("复制图片", CopyShortcut, canvas.HasImage);
             copyImage.Click += delegate { _ = CopyImage(); };
             copyImageItems.Add(copyImage);
             menu.Items.Add(copyImage);
-            var reveal = new MenuItem { Header = "在文件管理器中定位", IsEnabled = loaded != null };
+            var reveal = MenuItem(OperatingSystem.IsMacOS() ? "在访达中显示" : "在文件管理器中定位", null, loaded != null);
             reveal.Click += delegate { RevealFile(); };
             revealItems.Add(reveal);
             menu.Items.Add(reveal);
             menu.Items.Add(new Separator());
-            AddMenu(menu, "适应窗口    F", canvas.Fit);
-            AddMenu(menu, "实际像素    0", canvas.ActualSize);
-            var preserve = new MenuItem { Header = "保持缩放与位置    K", ToggleType = MenuItemToggleType.CheckBox, IsChecked = preserveZoom };
+            AddMenu(menu, "适应窗口", canvas.Fit, "F");
+            AddMenu(menu, "实际像素", canvas.ActualSize, "0");
+            var preserve = MenuItem("保持缩放与位置", "K");
+            preserve.ToggleType = MenuItemToggleType.CheckBox;
+            preserve.IsChecked = preserveZoom;
             preserve.Click += delegate { SetPreserveZoom(!preserveZoom); };
             preserveItems.Add(preserve);
             menu.Items.Add(preserve);
-            AddMenu(menu, "顺时针旋转    R", delegate { Rotate(1); });
-            var modes = new MenuItem { Header = "显示模式    P" };
+            AddMenu(menu, "顺时针旋转", delegate { Rotate(1); }, "R");
+            var modes = MenuItem("显示模式", "P");
             var smooth = new MenuItem { Header = "平滑模式（适合照片）", ToggleType = MenuItemToggleType.CheckBox, IsChecked = !canvas.PixelMode };
             var pixel = new MenuItem { Header = "像素模式（保留像素边界）", ToggleType = MenuItemToggleType.CheckBox, IsChecked = canvas.PixelMode };
+            smooth.Classes.Add("viewerMenuItem");
+            pixel.Classes.Add("viewerMenuItem");
             smooth.Click += delegate { SetDisplayMode(false); };
             pixel.Click += delegate { SetDisplayMode(true); };
             smoothModeItems.Add(smooth);
@@ -304,17 +428,80 @@ namespace FastImageViewer.Desktop
             modes.Items.Add(smooth);
             modes.Items.Add(pixel);
             menu.Items.Add(modes);
-            AddMenu(menu, "透明背景棋盘    B", canvas.ToggleCheckerboard);
+            AddMenu(menu, "透明背景棋盘", canvas.ToggleCheckerboard, "B");
             menu.Items.Add(new Separator());
-            AddMenu(menu, "全屏    F11", ToggleFullscreen);
-            AddMenu(menu, "隐藏 / 显示工具栏    T", ToggleChrome);
-            AddMenu(menu, "操作指南    F1", delegate { TogglePanel("help"); });
+            AddMenu(menu, "全屏", ToggleFullscreen, "F11");
+            AddMenu(menu, "隐藏 / 显示工具栏", ToggleChrome, "T");
+            var appearance = MenuItem("主题");
+            foreach (DesktopThemeMode mode in new[] { DesktopThemeMode.System, DesktopThemeMode.Light, DesktopThemeMode.Dark })
+            {
+                var selectedMode = mode;
+                var item = MenuItem(mode == DesktopThemeMode.System ? "跟随系统" : mode == DesktopThemeMode.Light ? "浅色" : "深色");
+                item.ToggleType = MenuItemToggleType.Radio;
+                item.IsChecked = mode == themeMode;
+                item.Click += delegate { SetThemeMode(selectedMode, true); };
+                if (!themeItems.ContainsKey(mode)) themeItems[mode] = new List<MenuItem>();
+                themeItems[mode].Add(item);
+                appearance.Items.Add(item);
+            }
+            menu.Items.Add(appearance);
+            if (residentPreference != null)
+            {
+                var settings = MenuItem("设置");
+                var keepRunning = MenuItem("关闭窗口后保持运行");
+                keepRunning.ToggleType = MenuItemToggleType.CheckBox;
+                keepRunning.IsChecked = residentEnabled;
+                keepRunning.Click += delegate { SetKeepRunning(!residentEnabled); };
+                residentItems.Add(keepRunning);
+                settings.Items.Add(keepRunning);
+                menu.Items.Add(settings);
+                menu.Items.Add(new Separator());
+                AddMenu(menu, "退出应用", QuitApplication, "⌘Q");
+            }
+            AddMenu(menu, "操作指南", delegate { TogglePanel("help"); }, "F1");
             return menu;
         }
 
-        private static void AddMenu(ContextMenu menu, string label, Action action)
+        private void SetKeepRunning(bool enabled)
         {
-            var item = new MenuItem { Header = label };
+            bool saved = residentPreference.Save(enabled);
+            residentEnabled = enabled;
+            foreach (var item in residentItems) item.IsChecked = enabled;
+            ResidentPreferenceChanged?.Invoke(enabled);
+            if (!saved) ShowMessage("本次会话已应用设置，但未能保存偏好。下次启动可能恢复原设置。");
+        }
+
+        private void QuitApplication()
+        {
+            if (QuitRequested != null) QuitRequested();
+            else
+            {
+                var desktop = Application.Current == null ? null : Application.Current.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime;
+                desktop?.Shutdown();
+            }
+        }
+
+        private static MenuItem MenuItem(string label, string shortcut = null, bool enabled = true)
+        {
+            var item = new MenuItem { Header = label, IsEnabled = enabled };
+            item.Classes.Add("viewerMenuItem");
+            if (!string.IsNullOrEmpty(shortcut))
+            {
+                string keyName = shortcut.StartsWith("⌘", StringComparison.Ordinal) ? shortcut.Substring(1) :
+                    shortcut.StartsWith("Ctrl+", StringComparison.Ordinal) ? shortcut.Substring(5) : shortcut;
+                if (keyName == "0") keyName = "D0";
+                Key key;
+                if (Enum.TryParse(keyName, true, out key))
+                    item.InputGesture = new KeyGesture(key,
+                        shortcut.StartsWith("⌘", StringComparison.Ordinal) ? KeyModifiers.Meta :
+                        shortcut.StartsWith("Ctrl+", StringComparison.Ordinal) ? KeyModifiers.Control : KeyModifiers.None);
+            }
+            return item;
+        }
+
+        private static void AddMenu(ContextMenu menu, string label, Action action, string shortcut = null)
+        {
+            var item = MenuItem(label, shortcut);
             item.Click += delegate { action(); };
             menu.Items.Add(item);
         }
@@ -329,8 +516,12 @@ namespace FastImageViewer.Desktop
                 Padding = new Thickness(0),
                 Margin = new Thickness(1, 0),
                 Background = Brushes.Transparent,
-                BorderThickness = new Thickness(0)
+                BorderThickness = new Thickness(0),
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center
             };
+            if (OperatingSystem.IsMacOS())
+                WindowDecorationProperties.SetElementRole(button, WindowDecorationsElementRole.User);
             button.Classes.Add("tool");
             ToolTip.SetTip(button, tip);
             button.Click += delegate { action(); };
@@ -347,8 +538,12 @@ namespace FastImageViewer.Desktop
                 Margin = new Thickness(1, 0),
                 Padding = new Thickness(6, 0),
                 Background = Brushes.Transparent,
-                BorderThickness = new Thickness(0)
+                BorderThickness = new Thickness(0),
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center
             };
+            if (OperatingSystem.IsMacOS())
+                WindowDecorationProperties.SetElementRole(button, WindowDecorationsElementRole.User);
             button.Classes.Add("tool");
             ToolTip.SetTip(button, tip);
             button.Click += delegate { action(); };
@@ -357,21 +552,64 @@ namespace FastImageViewer.Desktop
 
         private static Border Divider()
         {
-            return new Border
-            {
-                Width = 1,
-                Height = 18,
-                Background = Brush("#D1D1D1"),
-                Margin = new Thickness(6, 0),
-                VerticalAlignment = VerticalAlignment.Center
-            };
+            var divider = new Border { Width = 1, Height = 18, Margin = new Thickness(6, 0), VerticalAlignment = VerticalAlignment.Center };
+            BindResource(divider, Border.BackgroundProperty, "Border");
+            return divider;
         }
 
-        private static SolidColorBrush Brush(string value) { return new SolidColorBrush(Color.Parse(value)); }
+        private static void BindResource(Control target, AvaloniaProperty property, string role)
+        {
+            target.Bind(property, target.GetResourceObservable("Viewer." + role));
+        }
 
         private static TextBlock Text(string value, double size, string color)
         {
-            return new TextBlock { Text = value, FontSize = size, Foreground = Brush(color) };
+            var text = new TextBlock { Text = value, FontSize = size };
+            string role = color == "#666666" ? "Muted" : color == "#BBBBBB" ? "Welcome" : "Text";
+            BindResource(text, TextBlock.ForegroundProperty, role);
+            return text;
+        }
+
+        private static ThemeVariant ThemeVariantFor(DesktopThemeMode mode)
+        {
+            return mode == DesktopThemeMode.Dark ? ThemeVariant.Dark : mode == DesktopThemeMode.Light ? ThemeVariant.Light : ThemeVariant.Default;
+        }
+
+        private void SetThemeMode(DesktopThemeMode mode, bool save)
+        {
+            themeMode = mode;
+            RequestedThemeVariant = ThemeVariantFor(mode);
+            ApplyNativeTheme();
+            UpdateThemeMenu();
+            if (save && !themePreference.Save(mode))
+                ShowMessage("主题已切换，但未能保存偏好。下次启动可能恢复原来的主题。");
+        }
+
+        private void ApplyNativeTheme()
+        {
+            MacNativeAppearance.SetAppearance(this, ActualThemeVariant == ThemeVariant.Dark);
+        }
+
+        private void UpdateThemeMenu()
+        {
+            foreach (var pair in themeItems)
+                foreach (var item in pair.Value) item.IsChecked = pair.Key == themeMode;
+        }
+
+        private void ApplyThemeSurfaces()
+        {
+            // Only update brushes. The decoded image, cache lease and viewport stay intact.
+            BindResource(this, BackgroundProperty, nativeGlass ? "Transparent" : "Canvas");
+            if (toolbar != null) BindResource(toolbar, Panel.BackgroundProperty, nativeGlass && OperatingSystem.IsMacOS() ? "Transparent" : "Chrome");
+            if (toolbarBackdrop != null) toolbarBackdrop.IsVisible = nativeGlass && OperatingSystem.IsMacOS();
+            if (toolbarTint != null) toolbarTint.IsVisible = nativeGlass && OperatingSystem.IsMacOS();
+            if (statusBar != null) BindResource(statusBar, Panel.BackgroundProperty, nativeGlass && OperatingSystem.IsMacOS() ? "Transparent" : "Chrome");
+            if (statusBackdrop != null) statusBackdrop.IsVisible = nativeGlass && OperatingSystem.IsMacOS();
+            if (statusTint != null) statusTint.IsVisible = nativeGlass && OperatingSystem.IsMacOS();
+            if (panel != null) BindResource(panel, Border.BackgroundProperty, nativeGlass ? "GlassChrome" : "Chrome");
+            // The canvas paints its own opaque backdrop, which would cover the
+            // native glass surface; let the glass show through when it is active.
+            BindResource(canvas, ImageCanvas.CanvasBrushProperty, nativeGlass ? "Transparent" : "Canvas");
         }
 
         private async void OpenFile()
@@ -547,16 +785,11 @@ namespace FastImageViewer.Desktop
             if (loaded == null && clipboardImage == null) return;
             var pixels = loaded == null ? clipboardImage : loaded.Pixels;
             int turns = loaded == null ? 0 : loaded.ExifQuarterTurns;
-            var oriented = ImageOrientation.Apply(pixels, turns, loaded != null && loaded.ExifFlipHorizontal, userTurns);
-            try
-            {
-                var bitmap = AvaloniaImages.From(oriented);
-                bool swapped = ((turns + userTurns) % 2) != 0;
-                int width = loaded == null ? clipboardWidth : loaded.PixelWidth;
-                int height = loaded == null ? clipboardHeight : loaded.PixelHeight;
-                canvas.SetImage(bitmap, swapped ? height : width, swapped ? width : height, preserveView);
-            }
-            finally { oriented.Dispose(); }
+            var bitmap = AvaloniaImages.FromOriented(pixels, turns, loaded != null && loaded.ExifFlipHorizontal, userTurns);
+            bool swapped = ((turns + userTurns) % 2) != 0;
+            int width = loaded == null ? clipboardWidth : loaded.PixelWidth;
+            int height = loaded == null ? clipboardHeight : loaded.PixelHeight;
+            canvas.SetImage(bitmap, swapped ? height : width, swapped ? width : height, preserveView);
         }
 
         private void Rotate(int turns)
@@ -595,8 +828,8 @@ namespace FastImageViewer.Desktop
             foreach (var item in copyImageItems) item.IsEnabled = loaded != null || clipboardImage != null;
             foreach (var item in revealItems) item.IsEnabled = loaded != null && !String.IsNullOrEmpty(loaded.Path);
             zoomInput.IsEnabled = fit.IsEnabled = actual.IsEnabled = hasImage;
-            fit.Background = hasImage && canvas.View.IsFit ? activeBrush : Brushes.Transparent;
-            actual.Background = hasImage && !canvas.View.IsFit && Math.Abs(canvas.View.Scale * canvas.DpiScale - 1) < 0.001 ? activeBrush : Brushes.Transparent;
+            fit.Classes.Set("active", hasImage && canvas.View.IsFit);
+            actual.Classes.Set("active", hasImage && !canvas.View.IsFit && Math.Abs(canvas.View.Scale * canvas.DpiScale - 1) < 0.001);
         }
 
         private void SetDisplayMode(bool pixel)
@@ -686,6 +919,7 @@ namespace FastImageViewer.Desktop
             if (panelKind == "help")
             {
                 HelpRow("滚轮", "围绕鼠标连续缩放");
+                if (OperatingSystem.IsMacOS()) HelpRow("触控板双指滑动 / 捏合", "移动图片 / 围绕指针位置缩放");
                 HelpRow("左键拖动", "自由平移图片");
                 HelpRow("双击", "适应窗口 / 实际像素");
                 HelpRow("← → / PgUp PgDn", "上一张 / 下一张");
@@ -701,11 +935,14 @@ namespace FastImageViewer.Desktop
                 HelpRow("T", "隐藏 / 显示工具栏");
                 HelpRow("P", "平滑 / 像素模式，底栏显示当前模式");
                 HelpRow("B", "透明棋盘");
-                HelpRow("Ctrl+O", "打开图片");
-                HelpRow("Ctrl+C / Ctrl+V", "复制图片 / 粘贴图片或文件");
+                HelpRow("D", "切换浅色 / 深色主题；更多菜单可选择跟随系统");
+                HelpRow(OpenShortcut, "打开图片");
+                HelpRow(CopyShortcut + " / " + PasteShortcut, "复制图片 / 粘贴图片或文件");
                 HelpRow("K", "保持缩放与位置切图");
-                HelpRow("Ctrl+Shift+O", "打开文件夹");
+                HelpRow(RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "⌘⇧O" : "Ctrl+Shift+O", "打开文件夹");
                 HelpRow("I / F1", "图片信息 / 操作指南");
+                if (OperatingSystem.IsMacOS())
+                    HelpRow("⌘Q", "退出应用。开启「设置 → 关闭窗口后保持运行」后，红色关闭按钮和 ⌘W 只隐藏窗口");
             }
             else if (clipboardImage != null)
             {
@@ -875,26 +1112,19 @@ namespace FastImageViewer.Desktop
 
         private void ToggleFullscreen()
         {
-            if (!fullscreen)
-            {
-                savedState = WindowState;
-                savedPosition = Position;
-                savedWidth = Width;
-                savedHeight = Height;
-                WindowState = WindowState.FullScreen;
-                fullscreen = true;
-            }
-            else
-            {
-                WindowState = WindowState.Normal;
-                Position = savedPosition;
-                Width = savedWidth;
-                Height = savedHeight;
-                if (savedState == WindowState.Maximized) WindowState = savedState;
-                fullscreen = false;
-            }
+            WindowState = WindowState == WindowState.FullScreen
+                ? fullscreenReturnState
+                : WindowState.FullScreen;
             ApplyChrome();
             canvas.Focus();
+        }
+
+        protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+        {
+            base.OnPropertyChanged(change);
+            if (change.Property == WindowStateProperty && change.GetNewValue<WindowState>() == WindowState.FullScreen)
+                fullscreenReturnState = change.GetOldValue<WindowState>() == WindowState.Maximized
+                    ? WindowState.Maximized : WindowState.Normal;
         }
 
         private void ToggleChrome()
@@ -905,20 +1135,28 @@ namespace FastImageViewer.Desktop
 
         private void ApplyChrome()
         {
-            bool hide = fullscreen || chromeHidden;
+            bool hide = chromeHidden;
             toolbar.IsVisible = !hide;
+            if (toolbarHost != null) toolbarHost.IsVisible = !hide;
             statusBar.IsVisible = !hide;
+            if (statusHost != null) statusHost.IsVisible = !hide;
         }
 
         private void OnPreviewKey(object sender, KeyEventArgs e)
         {
             if (e.Handled) return;
             bool ctrl = e.KeyModifiers.HasFlag(KeyModifiers.Control);
+            bool command = e.KeyModifiers.HasFlag(KeyModifiers.Meta);
+            bool commandOrCtrl = ctrl || (RuntimeInformation.IsOSPlatform(OSPlatform.OSX) && command);
             bool shift = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
             if (e.KeyModifiers.HasFlag(KeyModifiers.Alt)) return;
             var top = TopLevel.GetTopLevel(this);
             var focused = top == null || top.FocusManager == null ? null : top.FocusManager.GetFocusedElement();
             Key key = e.Key;
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX) && command && key == Key.W)
+            { Close(); e.Handled = true; return; }
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX) && command && key == Key.Q)
+            { QuitApplication(); e.Handled = true; return; }
             if (focused is TextBox)
             {
                 if (key == Key.Enter) { TryApplyZoom(); canvas.Focus(); e.Handled = true; }
@@ -926,13 +1164,13 @@ namespace FastImageViewer.Desktop
                 return;
             }
             if (focused is MenuItem) return;
-            if (ctrl && key == Key.C) { _ = CopyImage(); }
-            else if (ctrl && key == Key.V) { _ = PasteImage(); }
-            else if (ctrl && key == Key.O) { if (shift) OpenFolder(); else OpenFile(); }
+            if (commandOrCtrl && key == Key.C) { _ = CopyImage(); }
+            else if (commandOrCtrl && key == Key.V) { _ = PasteImage(); }
+            else if (commandOrCtrl && key == Key.O) { if (shift) OpenFolder(); else OpenFile(); }
             else if (key == Key.Escape)
             {
                 if (panel.IsVisible) { panel.IsVisible = false; panelKind = null; }
-                else if (fullscreen) ToggleFullscreen();
+                else if (WindowState == WindowState.FullScreen) ToggleFullscreen();
                 else if (chromeHidden) { chromeHidden = false; ApplyChrome(); }
                 else return;
             }
@@ -940,7 +1178,7 @@ namespace FastImageViewer.Desktop
             else if (key == Key.F1) TogglePanel("help");
             else if (ctrl && (key == Key.Left || key == Key.Right || key == Key.Up || key == Key.Down))
                 canvas.Pan(key == Key.Left ? 60 : key == Key.Right ? -60 : 0, key == Key.Up ? 60 : key == Key.Down ? -60 : 0);
-            else if (ctrl) return;
+            else if (ctrl || command) return;
             else if (key == Key.Left || key == Key.PageUp) Navigate(-1);
             else if (key == Key.Right || key == Key.PageDown || (key == Key.Space && canvas.IsFocused)) Navigate(shift ? -1 : 1);
             else if (key == Key.Home) ShowIndex(0);
@@ -951,6 +1189,7 @@ namespace FastImageViewer.Desktop
             else if (key == Key.D0 || key == Key.NumPad0) canvas.ActualSize();
             else if (key == Key.R) Rotate(shift ? -1 : 1);
             else if (key == Key.I) TogglePanel("info");
+            else if (key == Key.D) SetThemeMode(ActualThemeVariant == ThemeVariant.Dark ? DesktopThemeMode.Light : DesktopThemeMode.Dark, true);
             else if (key == Key.P) SetDisplayMode(!canvas.PixelMode);
             else if (key == Key.K) SetPreserveZoom(!preserveZoom);
             else if (key == Key.B) canvas.ToggleCheckerboard();

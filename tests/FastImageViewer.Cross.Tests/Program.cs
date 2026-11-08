@@ -1,3 +1,5 @@
+using Avalonia;
+using Avalonia.Headless;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -19,8 +21,21 @@ namespace FastImageViewer.CrossTests
         [STAThread]
         private static int Main(string[] args)
         {
+            Avalonia.AppBuilder.Configure<FastImageViewer.Desktop.App>()
+                .UseSkia()
+                .UseHeadless(new Avalonia.Headless.AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false })
+                .SetupWithoutStarting();
             samples = Path.Combine(args[0], "samples");
             Directory.CreateDirectory(samples);
+            Run("theme appearance, view preservation and persistence", () => ThemeAppearanceTests.RunAll(args[0]));
+            Run("theme preference persistence and failures", () => ThemePreferenceTests.RunAll(args[0]));
+            Run("macOS startup and running file activation", MacActivationTests.RunAll);
+            Run("macOS keep-running preference and window lifecycle", delegate { ResidentLifecycleTests.RunAll(args[0]); });
+            Run("macOS unified toolbar layout and interaction roles", UnifiedChromeTests.RunAll);
+            Run("fullscreen chrome visibility and native state transitions", FullscreenChromeTests.RunAll);
+            Run("image sampled toolbar backdrop", ImageToolbarBackdropTests.RunAll);
+            Run("macOS trackpad pan and pinch", TrackpadTests.RunAll);
+            Run("toolbar and canvas menus reopen", MenuRegressionTests.TestMoreMenuAndCanvasContextMenu);
             Run("shared image-cache regressions", delegate { ImageLoadCacheTests.RunAll(args[0]); });
             Run("mouse zoom anchor", TestZoom);
             Run("fit and resize", TestFit);
@@ -73,6 +88,10 @@ namespace FastImageViewer.CrossTests
             Run("clipboard failure, text focus and closed response", DesktopWorkflowTests.TestClipboardFailureAndFocus);
             Run("WebP folder browsing and natural order", delegate { DesktopWorkflowTests.TestWebpDirectory(samples); });
             Run("clipboard file priority and keep-view navigation", delegate { DesktopWorkflowTests.TestFileClipboardAndNavigation(samples); });
+            Run("pixel preparation direct copy and lifetime", PixelPreparationTests.TestDirectCopy);
+            Run("pixel preparation orientation and transparency", PixelPreparationTests.TestTransforms);
+            Run("pixel preparation format fallback", PixelPreparationTests.TestFormatFallback);
+            if (Array.IndexOf(args, "--benchmark-pixels") >= 0) PixelPreparationTests.Benchmark();
             Console.WriteLine("RESULT: " + passed + " passed, " + failed + " failed");
             return failed == 0 ? 0 : 1;
         }

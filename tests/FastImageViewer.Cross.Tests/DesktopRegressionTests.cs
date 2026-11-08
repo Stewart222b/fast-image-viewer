@@ -13,16 +13,14 @@ namespace FastImageViewer.CrossTests
 {
     internal static class DesktopRegressionTests
     {
-        private static bool started;
 
         private static Window CreateWindow(out ImageCanvas canvas)
         {
-            if (!started)
+            if (Application.Current == null)
             {
                 AppBuilder.Configure<Application>()
                     .UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = true })
                     .SetupWithoutStarting();
-                started = true;
             }
             canvas = new ImageCanvas();
             var window = new Window { Width = 800, Height = 600, Content = canvas };

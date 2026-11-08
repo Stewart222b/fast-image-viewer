@@ -168,6 +168,20 @@ namespace FastImageViewer.CrossTests
                 Check(clipboard.Reads == 2, "text editing retains Ctrl+V");
                 Call(window, "OnPreviewKey", window, new KeyEventArgs { Key = Key.K });
                 Check(!Field<bool>(window, "preserveZoom"), "text editing retains K");
+                if (System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.OSX))
+                {
+                    var textPaste = new KeyEventArgs { Key = Key.V, KeyModifiers = KeyModifiers.Meta };
+                    Call(window, "OnPreviewKey", window, textPaste);
+                    Check(!textPaste.Handled && clipboard.Reads == 2, "text editing retains Command+V");
+                    canvas.Focus();
+                    clipboard.Data = new ClipboardPicture { Png = Fixture() };
+                    var imagePaste = new KeyEventArgs { Key = Key.V, KeyModifiers = KeyModifiers.Meta };
+                    Call(window, "OnPreviewKey", window, imagePaste);
+                    Check(imagePaste.Handled && clipboard.Reads == 3, "Command+V pastes into the canvas");
+                    bool pixelMode = canvas.PixelMode;
+                    Call(window, "OnPreviewKey", window, new KeyEventArgs { Key = Key.P, KeyModifiers = KeyModifiers.Meta });
+                    Check(canvas.PixelMode == pixelMode, "unassigned Command combinations do not trigger plain-letter actions");
+                }
                 canvas.Focus();
                 var oldResponse = new TaskCompletionSource<ClipboardPicture>();
                 clipboard.Pending = oldResponse;

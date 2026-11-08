@@ -1,7 +1,55 @@
 <Application xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              x:Class="FastImageViewer.Desktop.App"
-             RequestedThemeVariant="Light">
+             RequestedThemeVariant="Default">
+  <Application.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.ThemeDictionaries>
+        <ResourceDictionary x:Key="Light">
+          <SolidColorBrush x:Key="Viewer.Transparent">Transparent</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Canvas">#E8E8E8</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Chrome">#F3F3F3</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Text">#262626</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Muted">#666666</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Icon">#414141</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Border">#B5B5B5</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Input">#FFFFFF</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Hover">#E1E1E1</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Pressed">#D6D6D6</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Selected">#D8D8D8</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Focus">#0078D4</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Welcome">#565656</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.CheckerDark">#D8D8D8</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.CheckerLight">#F0F0F0</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.GlassChrome">#CCF3F3F3</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.ToolbarTint">#BFFFFFFF</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.MenuSurface">#F0F4F4F4</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.MenuBorder">#28000000</SolidColorBrush>
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="Dark">
+          <SolidColorBrush x:Key="Viewer.Transparent">Transparent</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Canvas">#1C1C1E</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Chrome">#29292B</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Text">#E8E8EB</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Muted">#B0B0B5</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Icon">#E2E2E6</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Border">#626267</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Input">#202022</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Hover">#3B3B3F</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Pressed">#4B4B50</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Selected">#46464C</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Focus">#75B8FF</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.Welcome">#B0B0B5</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.CheckerDark">#38383A</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.CheckerLight">#48484B</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.GlassChrome">#CC29292B</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.ToolbarTint">#B829292B</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.MenuSurface">#F02B2B2D</SolidColorBrush>
+          <SolidColorBrush x:Key="Viewer.MenuBorder">#30FFFFFF</SolidColorBrush>
+        </ResourceDictionary>
+      </ResourceDictionary.ThemeDictionaries>
+    </ResourceDictionary>
+  </Application.Resources>
   <Application.Styles>
     <FluentTheme />
     <Style Selector="Button.tool">
@@ -10,21 +58,72 @@
       <Setter Property="Padding" Value="4,0" />
       <Setter Property="MinWidth" Value="32" />
       <Setter Property="Height" Value="32" />
-      <Setter Property="CornerRadius" Value="2" />
-      <Setter Property="Foreground" Value="#262626" />
+      <Setter Property="CornerRadius" Value="8" />
+      <Setter Property="Foreground" Value="{DynamicResource Viewer.Text}" />
       <Setter Property="VerticalAlignment" Value="Center" />
     </Style>
+    <Style Selector="Button.tool.active">
+      <Setter Property="Background" Value="{DynamicResource Viewer.Selected}" />
+    </Style>
     <Style Selector="Button.tool:pointerover">
-      <Setter Property="Background" Value="#E1E1E1" />
+      <Setter Property="Background" Value="{DynamicResource Viewer.Hover}" />
     </Style>
     <Style Selector="Button.tool:pressed">
-      <Setter Property="Background" Value="#D6D6D6" />
+      <Setter Property="Background" Value="{DynamicResource Viewer.Pressed}" />
+    </Style>
+    <Style Selector="TextBox">
+      <Setter Property="Background" Value="{DynamicResource Viewer.Input}" />
+      <Setter Property="Foreground" Value="{DynamicResource Viewer.Text}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Viewer.Border}" />
+      <Setter Property="CaretBrush" Value="{DynamicResource Viewer.Text}" />
+    </Style>
+    <Style Selector="ContextMenu">
+      <Setter Property="Background" Value="{DynamicResource Viewer.Chrome}" />
+      <Setter Property="Foreground" Value="{DynamicResource Viewer.Text}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Viewer.Border}" />
+    </Style>
+    <Style Selector="ContextMenu.viewerMenu">
+      <Setter Property="Background" Value="{DynamicResource Viewer.MenuSurface}" />
+      <Setter Property="Foreground" Value="{DynamicResource Viewer.Text}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Viewer.MenuBorder}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="18" />
+      <Setter Property="Padding" Value="6" />
+      <Setter Property="WindowManagerAddShadowHint" Value="True" />
+    </Style>
+    <Style Selector="MenuItem.viewerMenuItem">
+      <Setter Property="Height" Value="30" />
+      <Setter Property="Padding" Value="8,4" />
+      <Setter Property="CornerRadius" Value="9" />
+      <Setter Property="FontSize" Value="13" />
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="Foreground" Value="{DynamicResource Viewer.Text}" />
+    </Style>
+    <Style Selector="MenuItem.viewerMenuItem:pointerover">
+      <Setter Property="Background" Value="{DynamicResource Viewer.Selected}" />
+    </Style>
+    <Style Selector="MenuItem.viewerMenuItem:selected /template/ Border#PART_LayoutRoot">
+      <Setter Property="Background" Value="{DynamicResource Viewer.Hover}" />
+    </Style>
+    <Style Selector="MenuItem.viewerMenuItem /template/ Popup#PART_Popup > Border">
+      <Setter Property="Background" Value="{DynamicResource Viewer.MenuSurface}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Viewer.MenuBorder}" />
+      <Setter Property="CornerRadius" Value="18" />
+      <Setter Property="Padding" Value="6" />
+    </Style>
+    <Style Selector="MenuItem.viewerMenuItem /template/ TextBlock#PART_InputGestureText">
+      <Setter Property="Foreground" Value="{DynamicResource Viewer.Muted}" />
+    </Style>
+    <Style Selector="ToolTip">
+      <Setter Property="Background" Value="{DynamicResource Viewer.Chrome}" />
+      <Setter Property="Foreground" Value="{DynamicResource Viewer.Text}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Viewer.Border}" />
     </Style>
     <Style Selector="Button.tool:disabled">
       <Setter Property="Opacity" Value="0.35" />
     </Style>
     <Style Selector="Button.tool:focus">
-      <Setter Property="BorderBrush" Value="#0078D4" />
+      <Setter Property="BorderBrush" Value="{DynamicResource Viewer.Focus}" />
       <Setter Property="BorderThickness" Value="1" />
     </Style>
   </Application.Styles>

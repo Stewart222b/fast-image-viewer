@@ -12,7 +12,9 @@ jobs:
   checks:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      AVALONIA_TELEMETRY_OPTOUT: 1
     strategy:
       fail-fast: false
       matrix:
@@ -29,6 +31,20 @@ jobs:
       - name: Unix runner architecture and argument handling
         if: runner.os != 'Windows'
         run: bash tests/unix-runner-test.sh
+      - name: macOS bundle script regressions
+        if: runner.os != 'Windows'
+        run: bash tests/macos-bundle-test.sh
+      - name: macOS native appearance bridge
+        if: runner.os == 'macOS'
+        run: sh tests/macos-native-test.sh
+      - name: macOS precise trackpad scrolling
+        if: runner.os == 'macOS'
+        run: sh tests/macos-trackpad-test.sh
+      - name: macOS self-contained application bundles
+        if: runner.os == 'macOS'
+        run: |
+          bash build-macos.sh osx-arm64
+          bash build-macos.sh osx-x64
       - name: Windows core tests
         if: runner.os == 'Windows'
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/test.ps1

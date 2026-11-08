@@ -17,7 +17,9 @@ namespace FastImageViewer.Desktop
 
         public static AppBuilder BuildAvaloniaApp()
         {
-            return AppBuilder.Configure<App>().UsePlatformDetect();
+            return AppBuilder.Configure<App>()
+                .UsePlatformDetect()
+                .With(new AvaloniaNativePlatformOptions { OverlayPopups = true });
         }
     }
 }

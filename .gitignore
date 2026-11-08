@@ -5,3 +5,4 @@ obj/
 AvaloniaUI/
 *.user
 *.suo
+.DS_Store

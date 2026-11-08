@@ -17,9 +17,14 @@ namespace FastImageViewer.Desktop
         private readonly WheelZoom wheel;
         private readonly WheelNavigation navigation = new WheelNavigation();
         private readonly DispatcherTimer timer;
-        private readonly SolidColorBrush canvasBrush = new SolidColorBrush(Color.FromRgb(32, 32, 32));
-        private readonly SolidColorBrush checkerDark = new SolidColorBrush(Color.FromRgb(56, 56, 56));
-        private readonly SolidColorBrush checkerLight = new SolidColorBrush(Color.FromRgb(68, 68, 68));
+        public static readonly StyledProperty<IBrush> CanvasBrushProperty = AvaloniaProperty.Register<ImageCanvas, IBrush>(nameof(CanvasBrush), new SolidColorBrush(Color.FromRgb(32, 32, 32)));
+        public static readonly StyledProperty<IBrush> CheckerDarkProperty = AvaloniaProperty.Register<ImageCanvas, IBrush>(nameof(CheckerDark), new SolidColorBrush(Color.FromRgb(56, 56, 56)));
+        public static readonly StyledProperty<IBrush> CheckerLightProperty = AvaloniaProperty.Register<ImageCanvas, IBrush>(nameof(CheckerLight), new SolidColorBrush(Color.FromRgb(68, 68, 68)));
+        public IBrush CanvasBrush { get { return GetValue(CanvasBrushProperty); } set { SetValue(CanvasBrushProperty, value); } }
+        public IBrush CheckerDark { get { return GetValue(CheckerDarkProperty); } set { SetValue(CheckerDarkProperty, value); } }
+        public IBrush CheckerLight { get { return GetValue(CheckerLightProperty); } set { SetValue(CheckerLightProperty, value); } }
+
+        static ImageCanvas() { AffectsRender<ImageCanvas>(CanvasBrushProperty, CheckerDarkProperty, CheckerLightProperty); }
         private Bitmap bitmap;
         private bool pixelMode;
         private bool checkerboard;
@@ -56,12 +61,17 @@ namespace FastImageViewer.Desktop
 
         public ImageCanvas()
         {
+            this.Bind(CanvasBrushProperty, this.GetResourceObservable("Viewer.Canvas"));
+            this.Bind(CheckerDarkProperty, this.GetResourceObservable("Viewer.CheckerDark"));
+            this.Bind(CheckerLightProperty, this.GetResourceObservable("Viewer.CheckerLight"));
             wheel = new WheelZoom(view);
             Focusable = true;
             ClipToBounds = true;
             Cursor = new Cursor(StandardCursorType.Arrow);
             timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
             timer.Tick += delegate { AdvanceWheelZoom(Timestamp); };
+            if (OperatingSystem.IsMacOS())
+                PointerTouchPadGestureMagnify += OnTouchPadMagnify;
         }
 
         public void SetImage(Bitmap image, int width, int height, bool preserveView = false)
@@ -148,6 +158,32 @@ namespace FastImageViewer.Desktop
             Changed();
         }
 
+        /// <summary>Applies a macOS trackpad pan in Avalonia logical points.</summary>
+        public void ProcessTrackpadPan(double deltaX, double deltaY)
+        {
+            if (bitmap == null || !IsFinite(deltaX) || !IsFinite(deltaY) || (deltaX == 0 && deltaY == 0)) return;
+            CancelWheelZoom();
+            navigation.Reset();
+            view.Pan(deltaX, deltaY);
+            Changed();
+        }
+
+        /// <summary>Applies one incremental macOS trackpad magnification.</summary>
+        public void ProcessTrackpadMagnify(double magnification, Point anchor)
+        {
+            if (bitmap == null || !IsFinite(magnification) || magnification <= -1 || !IsFinite(anchor.X) || !IsFinite(anchor.Y)) return;
+            CancelWheelZoom();
+            navigation.Reset();
+            view.ZoomAt(1 + magnification, anchor.X, anchor.Y);
+            Changed();
+        }
+
+        private void OnTouchPadMagnify(object sender, PointerDeltaEventArgs e)
+        {
+            ProcessTrackpadMagnify(e.Delta.X, e.GetPosition(this));
+            e.Handled = true;
+        }
+
         public bool HitTest(Point point)
         {
             return point.X >= 0 && point.Y >= 0 && point.X <= Bounds.Width && point.Y <= Bounds.Height;
@@ -155,7 +191,7 @@ namespace FastImageViewer.Desktop
 
         public override void Render(DrawingContext context)
         {
-            context.FillRectangle(canvasBrush, new Rect(Bounds.Size));
+            context.FillRectangle(CanvasBrush, new Rect(Bounds.Size));
             if (bitmap == null) return;
             var rect = new Rect(view.OffsetX, view.OffsetY, view.ImageWidth * view.Scale, view.ImageHeight * view.Scale);
             if (checkerboard) DrawChecker(context, rect);
@@ -295,6 +331,31 @@ namespace FastImageViewer.Desktop
             if (ViewChanged != null) ViewChanged();
         }
 
+        /// <summary>Draws only image pixels that geometrically overlap a toolbar band.</summary>
+        internal void DrawToolbarImage(DrawingContext context, Rect strip, bool bottom = false)
+        {
+            if (bitmap == null || strip.Width <= 0 || strip.Height <= 0 || view.Scale <= 0) return;
+            double bandY = bottom ? view.ViewportHeight : -strip.Height;
+            var band = new Rect(0, bandY, Math.Min(strip.Width, view.ViewportWidth), strip.Height);
+            var image = new Rect(view.OffsetX, view.OffsetY,
+                view.ImageWidth * view.Scale, view.ImageHeight * view.Scale);
+            var intersection = image.Intersect(band);
+            if (intersection.Width <= 0 || intersection.Height <= 0) return;
+
+            // View coordinates use the source image's logical dimensions. The
+            // decoded bitmap may be downsampled, so translate by its actual ratio.
+            double bitmapRatioX = bitmap.Size.Width / view.ImageWidth;
+            double bitmapRatioY = bitmap.Size.Height / view.ImageHeight;
+            var source = new Rect(
+                (intersection.X - image.X) / view.Scale * bitmapRatioX,
+                (intersection.Y - image.Y) / view.Scale * bitmapRatioY,
+                intersection.Width / view.Scale * bitmapRatioX,
+                intersection.Height / view.Scale * bitmapRatioY);
+            var destination = new Rect(intersection.X, intersection.Y - bandY,
+                intersection.Width, intersection.Height);
+            context.DrawImage(bitmap, source, destination);
+        }
+
         private void ReplaceBitmap(Bitmap image)
         {
             if (bitmap != null) bitmap.Dispose();
@@ -316,7 +377,7 @@ namespace FastImageViewer.Desktop
                 {
                     for (int x = x0; x < x1; x++)
                     {
-                        var color = ((x + y) & 1) == 0 ? checkerDark : checkerLight;
+                        var color = ((x + y) & 1) == 0 ? CheckerDark : CheckerLight;
                         context.FillRectangle(color, new Rect(x * size, y * size, size, size));
                     }
                 }
@@ -324,5 +385,6 @@ namespace FastImageViewer.Desktop
         }
 
         private static double Timestamp { get { return (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency; } }
+        private static bool IsFinite(double value) { return !Double.IsNaN(value) && !Double.IsInfinity(value); }
     }
 }
