@@ -61,7 +61,11 @@ cat > "$tmp/bin/file" <<'SH'
 case "$1" in *.dll|*.json|*.pdb|*.xml) echo 'ASCII text' ;; *) echo 'Mach-O 64-bit executable' ;; esac
 SH
 chmod +x "$tmp/bin/"*
+# The bundle script also probes $HOME/.dotnet before falling back to PATH. Point
+# HOME at the sandbox so a real SDK on the runner cannot shadow the stubs.
+mkdir -p "$tmp/home"
 unset DOTNET_ROOT
+export HOME="$tmp/home"
 export PATH="$tmp/bin:$PATH" STATE="$tmp/state"
 
 # Default RID follows mocked host architecture; all output stays in this temporary project.
