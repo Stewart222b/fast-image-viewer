@@ -95,7 +95,7 @@ namespace FastImageViewer.CrossTests
                 canvas.Zoom(1.7);
                 canvas.Pan(23, -14);
 
-                object bitmap = Field<object>(canvas, "bitmap");
+                object bitmap = Field<object>(canvas, "pixels");
                 object clipboardImage = Field<object>(window, "clipboardImage");
                 var view = canvas.View;
                 double scale = view.Scale, offsetX = view.OffsetX, offsetY = view.OffsetY;
@@ -105,7 +105,7 @@ namespace FastImageViewer.CrossTests
                 {
                     ClickTheme(window, mode);
                     Dispatcher.UIThread.RunJobs();
-                    Check(ReferenceEquals(bitmap, Field<object>(canvas, "bitmap")), "canvas bitmap survives theme change " + mode);
+                    Check(ReferenceEquals(bitmap, Field<object>(canvas, "pixels")), "canvas bitmap survives theme change " + mode);
                     Check(ReferenceEquals(clipboardImage, Field<object>(window, "clipboardImage")), "clipboard source survives theme change " + mode);
                     Near(view.Scale, scale, "scale survives theme change " + mode);
                     Near(view.OffsetX, offsetX, "horizontal offset survives theme change " + mode);

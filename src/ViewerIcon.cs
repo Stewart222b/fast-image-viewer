@@ -43,6 +43,7 @@ namespace FastImageViewer
                     Path(dc, "M8,7 L8,11 M7,11 L9,11");
                     dc.DrawEllipse(pen.Brush, null, new Point(8, 4.5), 0.8, 0.8); break;
                 case "fullscreen": Path(dc, "M6,2 L2,2 2,6 M10,2 L14,2 14,6 M2,10 L2,14 6,14 M14,10 L14,14 10,14"); break;
+                case "exitFullscreen": Path(dc, "M2,6 L6,6 6,2 M10,2 L10,6 14,6 M2,10 L6,10 6,14 M14,10 L10,10 10,14"); break;
                 case "more":
                     for (int x = 3; x <= 13; x += 5) dc.DrawEllipse(pen.Brush, null, new Point(x, 8), 1, 1); break;
                 case "close": Path(dc, "M4,4 L12,12 M12,4 L4,12"); break;

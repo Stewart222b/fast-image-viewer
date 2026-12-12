@@ -66,7 +66,7 @@ namespace FastImageViewer.CrossTests
             var window = Create(clipboard);
             try
             {
-                window.PasteImage().GetAwaiter().GetResult();
+                Complete(window.PasteImage());
                 var canvas = Field<ImageCanvas>(window, "canvas");
                 Check(canvas.HasImage && canvas.View.ImageWidth == 3 && canvas.View.ImageHeight == 2, "paste displays the memory image");
                 canvas.Zoom(8);
@@ -147,10 +147,10 @@ namespace FastImageViewer.CrossTests
             var window = Create(clipboard);
             try
             {
-                window.PasteImage().GetAwaiter().GetResult();
+                Complete(window.PasteImage());
                 var canvas = Field<ImageCanvas>(window, "canvas");
                 clipboard.Data = new ClipboardPicture { Png = new byte[] { 1, 2, 3 } };
-                window.PasteImage().GetAwaiter().GetResult();
+                Complete(window.PasteImage());
                 Check(canvas.HasImage && canvas.View.ImageWidth == 3, "invalid clipboard preserves existing image");
                 var preview = DesktopWorkflow.DecodeClipboardPicture(Fixture(), 6000, 4000);
                 using (preview.Pixels)
@@ -163,6 +163,10 @@ namespace FastImageViewer.CrossTests
                     Check(large.Pixels.GetPixel(0, 0).Red > 200, "preview keeps source colors");
                 }
                 var input = Field<TextBox>(window, "zoomInput");
+                canvas.Focus();
+                var locate = new KeyEventArgs { Key = Key.Enter, KeyModifiers = KeyModifiers.Control };
+                Call(window, "OnPreviewKey", window, locate);
+                Check(locate.Handled, "Ctrl+Enter reaches file location and safely ignores a clipboard image");
                 input.Focus();
                 Call(window, "OnPreviewKey", window, new KeyEventArgs { Key = Key.V, KeyModifiers = KeyModifiers.Control });
                 Check(clipboard.Reads == 2, "text editing retains Ctrl+V");
@@ -236,8 +240,9 @@ namespace FastImageViewer.CrossTests
             var window = Create(clipboard);
             try
             {
-                window.PasteImage().GetAwaiter().GetResult();
-                WaitUntil(() => Field<FastImageViewer.Imaging.Picture>(window, "loaded")?.Path == first);
+                Complete(window.PasteImage());
+                WaitUntil(() => Field<FastImageViewer.Imaging.Picture>(window, "loaded")?.Path == first &&
+                    Field<List<string>>(window, "files").Count == 2);
                 var canvas = Field<ImageCanvas>(window, "canvas");
                 Check(canvas.View.ImageWidth == 800 && Field<List<string>>(window, "files").Count == 2, "file list takes priority over clipboard bitmap and opens its folder");
                 canvas.ActualSize();
@@ -264,6 +269,66 @@ namespace FastImageViewer.CrossTests
                 Complete(pendingPaste);
                 Check(canvas.View.ImageWidth == 1000 && Field<FastImageViewer.Imaging.Picture>(window, "loaded")?.Path == second,
                     "late clipboard response cannot replace newer opened file");
+            }
+            finally { window.Close(); }
+        }
+
+        public static void TestOpeningAndNavigation(string samples)
+        {
+            var root = Directory.CreateDirectory(Path.GetFullPath(Path.Combine(samples, "opening-order"))).FullName;
+            string[] paths = { Path.Combine(root, "photo1.png"), Path.Combine(root, "photo2.png"), Path.Combine(root, "photo10.png") };
+            foreach (string path in paths) File.WriteAllBytes(path, Fixture());
+            var window = Create(new FakeClipboard());
+            try
+            {
+                string Current() => Field<FastImageViewer.Imaging.Picture>(window, "loaded")?.Path;
+                window.OpenPaths(new[] { paths[1] });
+                window.Navigate(1);
+                WaitUntil(() => Current() == paths[2]);
+                Check(Field<TextBlock>(window, "counter").Text == "3 / 3", "early next uses the selected file's natural index");
+                var canvas = Field<ImageCanvas>(window, "canvas");
+                Call(window, "SetPreserveZoom", true);
+                canvas.Zoom(2);
+                window.OpenPaths(new[] { paths[2] });
+                window.Navigate(Int32.MaxValue);
+                window.Navigate(-1);
+                WaitUntil(() => Current() == paths[1]);
+                Check(Field<int>(window, "index") == 1, "queued moves clamp in input order");
+                Check(canvas.View.IsFit, "early navigation in a new selection does not inherit unrelated zoom");
+                window.OpenPaths(new[] { paths[0] });
+                window.Navigate(1);
+                window.OpenPaths(new[] { paths[2], paths[0], paths[0] });
+                WaitUntil(() => Current() == paths[0] && Field<List<string>>(window, "files").Count == 2);
+                Check(Field<int>(window, "index") == 0, "a replaced scan must not publish its pending move or siblings");
+                window.OpenPaths(new[] { root });
+                window.Navigate(Int32.MaxValue);
+                WaitUntil(() => Current() == paths[2]);
+            }
+            finally { window.Close(); }
+        }
+
+        public static void TestClipboardDuringNavigation(string samples)
+        {
+            string folder = Directory.CreateDirectory(Path.GetFullPath(Path.Combine(samples, "clipboard-races"))).FullName;
+            string file = Path.Combine(folder, "photo.png");
+            File.WriteAllBytes(file, Fixture(7, 5));
+            var clipboard = new FakeClipboard { Data = new ClipboardPicture { Png = Fixture(301, 201) } };
+            var window = Create(clipboard);
+            try
+            {
+                Complete(window.PasteImage());
+                Call(window, "Rotate", 1);
+                var copy = window.CopyImage();
+                window.OpenPaths(new[] { file });
+                Complete(copy);
+                using (var result = DesktopWorkflow.DecodeClipboard(clipboard.Written))
+                    Check(result.Width == 201 && result.Height == 301 && result.GetPixel(200, 0).Red > 240,
+                        "copy keeps a stable snapshot when the window releases the source");
+                var paste = window.PasteImage();
+                window.OpenPaths(new[] { file });
+                Complete(paste);
+                WaitUntil(() => Field<FastImageViewer.Imaging.Picture>(window, "loaded")?.Path == file);
+                Check(Field<ImageCanvas>(window, "canvas").View.ImageWidth == 7, "late clipboard decode cannot replace a file");
             }
             finally { window.Close(); }
         }

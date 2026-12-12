@@ -5,7 +5,9 @@ using System.Linq;
 using System.Reflection;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
+using Avalonia.Platform;
 using FastImageViewer.Desktop;
+using SkiaSharp;
 
 namespace FastImageViewer.CrossTests
 {
@@ -17,6 +19,7 @@ namespace FastImageViewer.CrossTests
             Directory.CreateDirectory(root);
             try
             {
+                TestIconAssets();
                 TestPreference(root);
                 TestEnabledCloseAndWarmRestore(root);
                 TestDisabledClose(root);
@@ -32,6 +35,21 @@ namespace FastImageViewer.CrossTests
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
             }
+        }
+
+        private static void TestIconAssets()
+        {
+            using var windowStream = AssetLoader.Open(new Uri("avares://FastImageViewer/WindowIcon.png"));
+            using var window = SKBitmap.Decode(windowStream);
+            Check(window != null && window.Width == 256 && window.Height == 256, "window loads the small icon");
+            Check(window.GetPixel(0, 0).Alpha == 0 && window.GetPixel(128, 128).Alpha == 255,
+                "window icon has rounded corners and a solid center");
+
+            using var trayStream = AssetLoader.Open(new Uri("avares://FastImageViewer/macos/MenuBarIcon.png"));
+            using var tray = SKBitmap.Decode(trayStream);
+            Check(tray != null && tray.Width == 32 && tray.Height == 32, "menu bar has a 2x template");
+            Check(tray.GetPixel(0, 0).Alpha == 0 && tray.Pixels.Any(p => p.Alpha == 255),
+                "menu bar template has both transparent and opaque pixels");
         }
 
         private static void TestPreference(string root)

@@ -1,4 +1,5 @@
 using System;
+using FastImageViewer.Core;
 using SkiaSharp;
 
 namespace FastImageViewer.Imaging
@@ -7,138 +8,70 @@ namespace FastImageViewer.Imaging
     {
         public static SKBitmap Apply(SKBitmap source, int exifQuarterTurns, bool flipHorizontal, int userQuarterTurns)
         {
-            if (source == null) throw new ArgumentNullException("source");
-            SKBitmap converted = null;
-            SKBitmap working = source;
-            if (source.ColorType != SKColorType.Bgra8888 || source.AlphaType != SKAlphaType.Unpremul)
+            if (source == null) throw new ArgumentNullException(nameof(source));
+            int turns = ExifOrientation.CombinedTurns(exifQuarterTurns, flipHorizontal, userQuarterTurns);
+            if (source.ColorType == SKColorType.Bgra8888 &&
+                (source.AlphaType == SKAlphaType.Unpremul || source.AlphaType == SKAlphaType.Opaque))
             {
-                converted = ConvertToBgra(source);
-                working = converted;
+                var result = Transform(source, turns, flipHorizontal);
+                // The native pixel pointer alone does not root its managed owner.
+                GC.KeepAlive(source);
+                return result;
             }
-            try
-            {
-                SKBitmap current = working;
-                SKBitmap owned = null;
-                if (Norm(exifQuarterTurns) != 0)
-                {
-                    var next = Rotate(current, exifQuarterTurns);
-                    Replace(ref current, ref owned, next);
-                }
-                if (flipHorizontal)
-                {
-                    var next = FlipHorizontal(current);
-                    Replace(ref current, ref owned, next);
-                }
-                if (Norm(userQuarterTurns) != 0)
-                {
-                    var next = Rotate(current, userQuarterTurns);
-                    Replace(ref current, ref owned, next);
-                }
-                if (owned == null) return Clone(working);
-                return owned;
-            }
-            finally
-            {
-                if (converted != null) converted.Dispose();
-            }
-        }
 
-        public static SKBitmap Rotate(SKBitmap source, int quarterTurns)
-        {
-            int turns = Norm(quarterTurns);
-            if (turns == 0) return Clone(source);
-            int width = source.Width;
-            int height = source.Height;
-            int destWidth = turns == 2 ? width : height;
-            int destHeight = turns == 2 ? height : width;
-            var dest = new SKBitmap(new SKImageInfo(destWidth, destHeight, SKColorType.Bgra8888, SKAlphaType.Unpremul));
-            unsafe
-            {
-                byte* src = (byte*)source.GetPixels();
-                byte* dst = (byte*)dest.GetPixels();
-                int srcStride = source.RowBytes;
-                int dstStride = dest.RowBytes;
-                for (int y = 0; y < height; y++)
-                {
-                    for (int x = 0; x < width; x++)
-                    {
-                        int nx;
-                        int ny;
-                        if (turns == 1) { nx = height - 1 - y; ny = x; }
-                        else if (turns == 2) { nx = width - 1 - x; ny = height - 1 - y; }
-                        else { nx = y; ny = width - 1 - x; }
-                        byte* from = src + y * srcStride + x * 4;
-                        byte* to = dst + ny * dstStride + nx * 4;
-                        to[0] = from[0];
-                        to[1] = from[1];
-                        to[2] = from[2];
-                        to[3] = from[3];
-                    }
-                }
-            }
-            return dest;
-        }
-
-        public static SKBitmap FlipHorizontal(SKBitmap source)
-        {
-            int width = source.Width;
-            int height = source.Height;
-            var dest = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul));
-            unsafe
-            {
-                byte* src = (byte*)source.GetPixels();
-                byte* dst = (byte*)dest.GetPixels();
-                int srcStride = source.RowBytes;
-                int dstStride = dest.RowBytes;
-                for (int y = 0; y < height; y++)
-                {
-                    for (int x = 0; x < width; x++)
-                    {
-                        byte* from = src + y * srcStride + x * 4;
-                        byte* to = dst + y * dstStride + (width - 1 - x) * 4;
-                        to[0] = from[0];
-                        to[1] = from[1];
-                        to[2] = from[2];
-                        to[3] = from[3];
-                    }
-                }
-            }
-            return dest;
-        }
-
-        private static void Replace(ref SKBitmap current, ref SKBitmap owned, SKBitmap next)
-        {
-            if (owned != null) owned.Dispose();
-            owned = next;
-            current = next;
-        }
-
-        private static int Norm(int turns)
-        {
-            int value = turns % 4;
-            return value < 0 ? value + 4 : value;
-        }
-
-        private static SKBitmap ConvertToBgra(SKBitmap source)
-        {
-            var info = new SKImageInfo(source.Width, source.Height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
-            var dest = new SKBitmap(info);
-            using (var canvas = new SKCanvas(dest))
+            var converted = new SKBitmap(source.Width, source.Height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+            using (var canvas = new SKCanvas(converted))
                 canvas.DrawBitmap(source, 0, 0);
-            return dest;
+            if (turns == 0 && !flipHorizontal) return converted;
+            using (converted) return Transform(converted, turns, flipHorizontal);
         }
 
-        private static SKBitmap Clone(SKBitmap source)
+        public static SKBitmap Rotate(SKBitmap source, int quarterTurns) => Apply(source, 0, false, quarterTurns);
+        public static SKBitmap FlipHorizontal(SKBitmap source) => Apply(source, 0, true, 0);
+
+        // Materialize pixels only when exporting or using a non-Skia renderer.
+        // A single pass keeps straight alpha and arbitrary source row padding.
+        private static unsafe SKBitmap Transform(SKBitmap source, int turns, bool flip)
         {
-            var dest = new SKBitmap(new SKImageInfo(source.Width, source.Height, SKColorType.Bgra8888, SKAlphaType.Unpremul));
-            unsafe
+            int width = source.Width, height = source.Height;
+            bool swap = (turns & 1) != 0;
+            var dest = new SKBitmap(swap ? height : width, swap ? width : height,
+                SKColorType.Bgra8888, SKAlphaType.Unpremul);
+            byte* src = (byte*)source.GetPixels();
+            byte* dst = (byte*)dest.GetPixels();
+            int srcStride = source.RowBytes, dstStride = dest.RowBytes;
+
+            if (!swap)
             {
-                byte* src = (byte*)source.GetPixels();
-                byte* dst = (byte*)dest.GetPixels();
-                int rows = source.Height;
-                int copy = source.Width * 4;
-                for (int y = 0; y < rows; y++)
-                    Buffer.MemoryCopy(src + y * source.RowBytes, dst + y * dest.RowBytes, copy, copy);
+                bool reverse = (turns == 2) ^ flip;
+                for (int y = 0; y < height; y++)
+                {
+                    uint* from = (uint*)(src + y * srcStride);
+                    uint* to = (uint*)(dst + (turns == 2 ? height - 1 - y : y) * dstStride);
+                    if (reverse)
+                        for (int x = 0; x < width; x++) to[width - 1 - x] = from[x];
+                    else
+                        Buffer.MemoryCopy(from, to, dstStride, width * 4);
+                }
+                return dest;
+            }
+
+            // Transpose a small block at a time so adjacent columns reuse cache
+            // lines instead of touching one pixel per row across the entire image.
+            const int block = 32;
+            bool reverseX = (turns == 1) ^ flip;
+            for (int top = 0; top < height; top += block)
+            for (int left = 0; left < width; left += block)
+            {
+                int bottom = Math.Min(top + block, height);
+                int right = Math.Min(left + block, width);
+                for (int x = left; x < right; x++)
+                {
+                    int row = turns == 1 ? x : width - 1 - x;
+                    uint* to = (uint*)(dst + row * dstStride);
+                    for (int y = top; y < bottom; y++)
+                        to[reverseX ? height - 1 - y : y] = ((uint*)(src + y * srcStride))[x];
+                }
             }
             return dest;
         }

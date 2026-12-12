@@ -173,11 +173,13 @@ namespace FastImageViewer
             {
                 byte[] before = File.ReadAllBytes(second);
                 Invoke("Rotate", 1);
+                Check(!surface.DisplayPixels.IsValueCreated, "rotation computed a bitmap on the UI thread");
                 Check(surface.Bitmap.PixelWidth == 520 && surface.Bitmap.PixelHeight == 900, "rotated bitmap dimensions incorrect");
                 Check(Loaded().PixelWidth == 900 && Loaded().PixelHeight == 520, "rotation changed source dimensions");
                 Invoke("Rotate", -1);
                 Check(surface.Bitmap.PixelWidth == 900 && surface.Bitmap.PixelHeight == 520, "inverse rotation did not restore image");
                 Check(Convert.ToBase64String(before) == Convert.ToBase64String(File.ReadAllBytes(second)), "rotation modified file contents");
+                CheckRenderedOrientations();
             });
             Run("information panel refreshes during load and recovery", delegate
             {
@@ -191,6 +193,29 @@ namespace FastImageViewer
                 window.Navigate(1); WaitLoaded(last);
                 Check(PanelText(body).Contains("4.png"), "recovery did not refresh information panel");
                 Invoke("TogglePanel", "info");
+            });
+            Run("fullscreen and normal toolbars restore independently", delegate
+            {
+                var root = Field<Grid>("root");
+                var input = Field<TextBox>("zoomInput");
+                var enter = new KeyEventArgs(Keyboard.PrimaryDevice, new TestPresentationSource(), Environment.TickCount, Key.F11)
+                    { RoutedEvent = Keyboard.PreviewKeyDownEvent, Source = input };
+                Invoke("OnKey", input, enter);
+                Check(enter.Handled && Field<bool>("fullscreen"), "F11 from the zoom editor");
+                Check(root.Children[0].Visibility == Visibility.Visible, "fullscreen initially shows the toolbar");
+                Invoke("ToggleChrome");
+                Check(root.Children[0].Visibility == Visibility.Collapsed, "T hides fullscreen controls");
+                Invoke("ToggleChrome");
+                Check(root.Children[2].Visibility == Visibility.Visible, "T restores fullscreen controls");
+                Invoke("ToggleChrome");
+                window.ToggleFullscreen();
+                Check(root.Children[0].Visibility == Visibility.Visible, "hidden fullscreen controls leaked into normal mode");
+                Invoke("ToggleChrome");
+                window.ToggleFullscreen();
+                Check(root.Children[0].Visibility == Visibility.Visible, "normal controls leaked into fullscreen");
+                window.ToggleFullscreen();
+                Check(root.Children[0].Visibility == Visibility.Collapsed, "normal preference was lost");
+                Invoke("ToggleChrome");
             });
             Run("compact and full-size layout remains usable", delegate
             {
@@ -349,8 +374,10 @@ namespace FastImageViewer
                 Check(Field<TextBlock>("counter").Text == "" && Field<TextBlock>("filename").Text == "剪贴板图片", "clipboard source labels are wrong");
                 Check(!Field<Button>("next").IsEnabled && !Field<Button>("previous").IsEnabled, "clipboard retained navigation");
                 clipboard.Data = null; Invoke("Rotate", 1); surface.ActualSize(); surface.Zoom(2); surface.ToggleCheckerboard();
-                BitmapSource expected = surface.Bitmap;
+                var snapshot = surface.DisplayPixels;
+                Check(!snapshot.IsValueCreated, "view changes materialized the clipboard pixels");
                 window.CopyImage(); PumpUntil(delegate { return clipboard.Data != null; }, "clipboard copy");
+                BitmapSource expected = snapshot.Value;
                 ClipboardImage copied = ClipboardImages.Read(clipboard.Data);
                 Check(copied.Bitmap.PixelWidth == 2 && copied.Bitmap.PixelHeight == 3, "copied viewport instead of oriented pixels");
                 var a = new FormatConvertedBitmap(expected, PixelFormats.Bgra32, null, 0);
@@ -389,7 +416,8 @@ namespace FastImageViewer
                 string fixture = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(args[0])), "tests", "fixtures", "webp", "lossless.webp");
                 File.Copy(fixture, webp, true); File.Copy(fixture, other, true);
                 window.OpenPaths(new[] { webp }); WaitLoaded(webp);
-                Check(surface.Bitmap.IsFrozen && Field<TextBlock>("counter").Text == "1 / 2", "WebP viewer/list integration failed");
+                PumpUntil(delegate { return Field<TextBlock>("counter").Text == "1 / 2"; }, "WebP folder scan");
+                Check(surface.Bitmap.IsFrozen, "WebP bitmap was not frozen");
                 window.Navigate(1); WaitLoaded(other);
                 Check(Field<TextBlock>("counter").Text == "2 / 2", "WebP folder navigation failed");
             });
@@ -552,6 +580,38 @@ namespace FastImageViewer
             public override bool IsDisposed { get { return false; } }
             protected override CompositionTarget GetCompositionTargetCore() { return null; }
         }
+        private static void CheckRenderedOrientations()
+        {
+            byte[] pixels = { 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255,
+                255, 255, 0, 255, 255, 0, 255, 255, 0, 255, 255, 255 };
+            var source = BitmapSource.Create(3, 2, 96, 96, PixelFormats.Bgra32, null, pixels, 12);
+            source.Freeze();
+            for (int turns = 0; turns < 4; turns++)
+            foreach (bool flip in new[] { false, true })
+            {
+                int width = turns % 2 == 0 ? 3 : 2, height = turns % 2 == 0 ? 2 : 3;
+                var canvas = new ImageSurface { PixelMode = true };
+                canvas.Measure(new Size(width * 8, height * 8));
+                canvas.Arrange(new Rect(0, 0, width * 8, height * 8));
+                canvas.UpdateLayout();
+                canvas.View.Resize(width * 8, height * 8);
+                canvas.SetImage(source, 3, 2, false, turns, flip);
+                canvas.Zoom(8);
+                var rendered = new RenderTargetBitmap(width * 8, height * 8, 96, 96, PixelFormats.Pbgra32);
+                rendered.Render(canvas);
+                Check(!canvas.DisplayPixels.IsValueCreated, "rendering materialized the transformed bitmap");
+                byte[] expected = new byte[24], actual = new byte[4];
+                canvas.Bitmap.CopyPixels(expected, width * 4, 0);
+                for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                {
+                    rendered.CopyPixels(new Int32Rect(x * 8 + 4, y * 8 + 4, 1, 1), actual, 4, 0);
+                    for (int channel = 0; channel < 4; channel++)
+                        Check(actual[channel] == expected[(y * width + x) * 4 + channel], "rendered and copied orientations disagree");
+                }
+            }
+        }
+
         private static void WaitLoaded(string path)
         {
             PumpUntil(delegate { return Loaded() != null && Loaded().Path == path && surface.Bitmap != null; }, "load " + Path.GetFileName(path));

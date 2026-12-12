@@ -2,6 +2,13 @@ namespace FastImageViewer.Core
 {
     public static class ExifOrientation
     {
+        // EXIF rotates, then mirrors. Moving the user's final rotation
+        // before a mirror reverses its sign.
+        public static int CombinedTurns(int exifQuarterTurns, bool flipHorizontal, int userQuarterTurns)
+        {
+            return (exifQuarterTurns + (flipHorizontal ? -userQuarterTurns : userQuarterTurns)) & 3;
+        }
+
         public static void Map(int orientation, out int quarterTurns, out bool flipHorizontal)
         {
             quarterTurns = 0;

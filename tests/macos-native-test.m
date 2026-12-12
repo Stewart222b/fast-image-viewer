@@ -3,6 +3,7 @@
 
 extern int FIVApplyLiquidGlass(void *windowHandle);
 extern int FIVSetWindowAppearance(void *windowHandle, int appearance);
+extern void FIVTestFullscreen(void);
 
 @interface FIVKeyView : NSView
 @property(nonatomic) NSUInteger keyDownCount;
@@ -77,6 +78,7 @@ int main(void)
 {
     @autoreleasepool {
         [NSApplication sharedApplication];
+        FIVTestFullscreen();
         NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 320, 200)
                                                        styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
                                                          backing:NSBackingStoreBuffered
@@ -112,8 +114,10 @@ int main(void)
 
         BOOL reduceTransparency = NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceTransparency;
         if (reduceTransparency) {
-            printf("SKIP: Liquid Glass and key-routing assertions skipped because Reduce Transparency is enabled.\n");
-        } else {
+            Require(glassEnabled == 0, @"glass must respect Reduce Transparency");
+        }
+#if __has_include(<AppKit/NSGlassEffectView.h>)
+        else if (@available(macOS 26.0, *)) {
             Require(glassEnabled == 1, @"FIVApplyLiquidGlass did not install NSGlassEffectView");
             Require([window.contentView isKindOfClass:NSGlassEffectView.class], @"window contentView is not NSGlassEffectView");
             NSGlassEffectView *glass = (NSGlassEffectView *)window.contentView;
@@ -123,10 +127,15 @@ int main(void)
             Require(source.window == window, @"source NSView lost its NSWindow after wrapping");
             Require(window.firstResponder == source, @"first responder changed after wrapping");
 
-            SendKey(window);
-            Require(source.keyDownCount == 1, @"NSWindow key event did not reach the original first-responder NSView");
-            printf("PASS: Liquid Glass wrapper preserved first responder and NSWindow key event routing.\n");
+            printf("PASS: Liquid Glass wrapper preserved first responder.\n");
         }
+#endif
+        else {
+            Require(glassEnabled == 0, @"missing Liquid Glass support should use normal appearance");
+        }
+        SendKey(window);
+        Require(source.keyDownCount == 1, @"NSWindow key event did not reach the original first-responder NSView");
+        printf("PASS: NSWindow key event routing.\n");
 
         Require(FIVSetWindowAppearance((__bridge void *)window, 2) == 1, @"could not set Dark Aqua appearance");
         Require([window.effectiveAppearance.name isEqualToString:NSAppearanceNameDarkAqua], @"effective appearance did not switch to Dark Aqua");

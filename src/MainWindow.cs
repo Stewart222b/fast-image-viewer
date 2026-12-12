@@ -10,7 +10,6 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Media.Imaging;
 using Microsoft.Win32;
 using FastImageViewer.Core;
 
@@ -29,6 +28,9 @@ namespace FastImageViewer
         private readonly ResourceDictionary popupStyles = ViewerTheme.PopupStyles();
         private readonly bool rememberTheme;
         private readonly Button themeToggle;
+        private readonly Button fullscreenButton;
+        private readonly List<MenuItem> fullscreenItems = new List<MenuItem>();
+        private readonly List<MenuItem> toolbarItems = new List<MenuItem>();
         private readonly List<MenuItem> lightThemeItems = new List<MenuItem>();
         private readonly List<MenuItem> darkThemeItems = new List<MenuItem>();
         private readonly TextBox zoomInput = new TextBox();
@@ -52,13 +54,17 @@ namespace FastImageViewer
         private readonly Action<string> revealFile;
         private ClipboardImage clipboardImage;
         private bool keepView;
+        private bool fitOnNextImage;
         private int clipboardOperationId;
         private readonly List<MenuItem> keepViewItems = new List<MenuItem>();
         private readonly List<MenuItem> copyImageItems = new List<MenuItem>();
         private readonly List<MenuItem> revealFileItems = new List<MenuItem>();
         private List<string> files = new List<string>();
+        private ImageFileList directorySnapshot;
         private LoadedImage loaded;
         private int index = -1;
+        private int navigationDirection = 1;
+        private List<int> pendingMoves;
         private int requestId;
         private int userTurns;
         private bool syncingZoomText;
@@ -66,6 +72,7 @@ namespace FastImageViewer
         private bool closed;
         private bool fullscreen;
         private bool chromeHidden;
+        private bool normalChromeHidden;
         private string panelKind;
         private WindowState savedState;
         private Rect savedBounds;
@@ -143,7 +150,8 @@ namespace FastImageViewer
             right.Children.Add(IconButton("info", "图片信息  I", delegate { TogglePanel("info"); }));
             themeToggle = IconButton("theme", "切换浅色 / 深色主题  D", delegate { SetTheme(!theme.IsDark); });
             right.Children.Add(themeToggle);
-            right.Children.Add(IconButton("fullscreen", "全屏 / 返回窗口  F11", ToggleFullscreen));
+            fullscreenButton = IconButton("fullscreen", "进入全屏  F11", ToggleFullscreen);
+            right.Children.Add(fullscreenButton);
             var more = IconButton("more", "更多操作", delegate { });
             var moreMenu = BuildContextMenu();
             more.Click += delegate { OpenMenu(moreMenu, more); };
@@ -362,16 +370,17 @@ namespace FastImageViewer
             lightThemeItems.Add(light); darkThemeItems.Add(dark);
             themes.Items.Add(light); themes.Items.Add(dark); menu.Items.Add(themes);
             menu.Items.Add(new Separator());
-            AddMenu(menu, "全屏", "F11", ToggleFullscreen);
-            AddMenu(menu, "隐藏 / 显示工具栏", "T", ToggleChrome);
+            fullscreenItems.Add(AddMenu(menu, "进入全屏", "F11", ToggleFullscreen));
+            toolbarItems.Add(AddMenu(menu, "隐藏工具栏", "T", ToggleChrome));
             AddMenu(menu, "操作指南", "F1", delegate { TogglePanel("help"); });
             return menu;
         }
 
-        private static void AddMenu(ContextMenu menu, string label, string key, Action action)
+        private static MenuItem AddMenu(ContextMenu menu, string label, string key, Action action)
         {
             var item = new MenuItem { Header = label, InputGestureText = key };
             item.Click += delegate { action(); }; menu.Items.Add(item);
+            return item;
         }
 
         private void OpenFile()
@@ -399,78 +408,137 @@ namespace FastImageViewer
 
         public async void OpenPaths(string[] paths)
         {
-            int version = ++requestId;
-            CancelLoad(); imageCache.Preload(new string[0]);
-            files = new List<string>(); index = -1; UpdateNavigation();
-            ResetDisplay();
+            int version = BeginLoad();
+            var cancellation = loadCancellation.Token;
+            var previousList = directorySnapshot;
+            var opening = Task.Run(() => ImageFileList.Open(paths, cancellation, previousList), cancellation);
+            fitOnNextImage = true;
+            files = new List<string>();
+            index = -1;
+            pendingMoves = new List<int>();
+            // Keep the last frame until the selected file is ready. Clearing the
+            // viewport and rebuilding the toolbar here costs an extra UI frame.
+            if (clipboardImage != null) ResetDisplay();
+            else
+            {
+                loaded = null;
+                surface.CancelWheelZoom();
+                UpdateActionStates();
+                if (panelKind == "info") BuildPanel();
+            }
             welcome.Visibility = Visibility.Collapsed;
-            ShowMessage("正在读取图片列表…");
+            message.Visibility = Visibility.Collapsed;
+            ShowLoadingDelayed(version);
             try
             {
-                var list = await Task.Run(delegate
-                {
-                    if (paths.Length == 1 && File.Exists(paths[0]) && ImageFiles.IsSupported(paths[0])) return ImageFiles.InDirectory(paths[0]);
-                    return ImageFiles.FromPaths(paths);
-                });
+                var initial = await opening;
                 if (closed || version != requestId) return;
-                files = list;
-                if (files.Count == 0) { ResetDisplay(); ShowMessage("没有找到可查看的图片。\n请打开 JPG、PNG、WebP、BMP、GIF、TIFF 或 ICO 文件。"); return; }
-                string selected = paths.Length == 1 && File.Exists(paths[0]) ? Path.GetFullPath(paths[0]) : null;
-                int selectedIndex = selected == null ? 0 : files.FindIndex(p => string.Equals(p, selected, StringComparison.OrdinalIgnoreCase));
-                ShowIndex(Math.Max(0, selectedIndex));
+                directorySnapshot = initial;
+                files = initial.Files;
+                if (files.Count == 0)
+                {
+                    pendingMoves = null;
+                    ResetDisplay();
+                    UpdateNavigation();
+                    ShowMessage("没有找到可查看的图片。\n请打开 JPG、PNG、WebP、BMP、GIF、TIFF 或 ICO 文件。");
+                    return;
+                }
+                if (!initial.NeedsSiblings)
+                {
+                    ShowIndex(ResolvePendingMoves(initial.Index), version, true);
+                    return;
+                }
+
+                // Decode the selected file and discover its neighbours independently.
+                ShowIndex(0, version, true);
+                var folder = await Task.Run(() => initial.WithSiblings(cancellation), cancellation);
+                if (closed || version != requestId) return;
+                directorySnapshot = folder;
+                files = folder.Files;
+                index = folder.Index;
+                int target = ResolvePendingMoves(index);
+                if (target != index) ShowIndex(target, BeginLoad());
+                else
+                {
+                    UpdateNavigation();
+                    if (loaded != null) imageLease.PreloadNeighbours(files, index, navigationDirection);
+                }
             }
-            catch (Exception ex) { if (!closed && version == requestId) { ResetDisplay(); ShowMessage("无法打开：" + ex.Message + "\n可以重新选择图片或文件夹。"); } }
+            catch (Exception ex)
+            {
+                if (closed || version != requestId) return;
+                // Losing directory access must not discard a readable file.
+                pendingMoves = null;
+                UpdateNavigation();
+                if (index >= 0)
+                {
+                    SetHint(counter, "无法读取同目录图片：" + ex.Message);
+                    return;
+                }
+                ResetDisplay();
+                ShowMessage("无法打开：" + ex.Message + "\n可以重新选择图片或文件夹。");
+            }
+        }
+
+        private int ResolvePendingMoves(int target)
+        {
+            foreach (int move in pendingMoves) target = ImageFileList.Move(target, move, files.Count);
+            pendingMoves = null;
+            return target;
         }
 
         public void Navigate(int direction)
         {
+            if (pendingMoves != null) { pendingMoves.Add(direction); return; }
             if (files.Count == 0) return;
-            int target = Math.Max(0, Math.Min(files.Count - 1, index + direction));
-            if (target != index) ShowIndex(target);
+            int target = ImageFileList.Move(index, direction, files.Count);
+            if (target != index) ShowIndex(target, BeginLoad());
         }
 
-        private async void ShowIndex(int target)
+        private int BeginLoad()
         {
-            if (target < 0 || target >= files.Count) return;
-            bool preserve = keepView && surface.Bitmap != null;
-            index = target;
-            int version = ++requestId;
             CancelLoad();
             loadCancellation = new CancellationTokenSource();
-            CancellationToken cancellation = loadCancellation.Token;
-            imageCache.Preload(new string[0]);
+            imageCache.Preload(null);
+            return ++requestId;
+        }
+
+        private async void ShowIndex(int target, int version, bool opening = false)
+        {
+            bool preserve = !fitOnNextImage && keepView && surface.HasImage;
+            navigationDirection = target < index ? -1 : 1;
+            index = target;
             string path = files[index];
-            loaded = null; clipboardImage = null; UpdateActionStates();
-            if (panelKind == "info") BuildPanel();
+            CancellationToken cancellation = loadCancellation.Token;
+            clipboardImage = null;
             surface.CancelWheelZoom();
-            userTurns = 0;
-            filename.Text = Path.GetFileName(path); SetHint(filename, path);
-            folder.Text = Path.GetDirectoryName(path);
-            Title = Path.GetFileName(path) + " - Fast Image Viewer";
-            metadata.Text = "正在打开…";
-            UpdateNavigation();
-            message.Visibility = Visibility.Collapsed;
-            ShowLoadingDelayed(version);
             ImageLoadCache<LoadedImage>.Lease nextLease = null;
             try
             {
-                nextLease = await imageCache.LoadAsync(path, cancellation);
+                var loading = imageCache.LoadAsync(path, cancellation);
+                userTurns = 0;
+                if (!loading.IsCompleted && !opening)
+                {
+                    loaded = null;
+                    UpdateActionStates();
+                    if (panelKind == "info") BuildPanel();
+                    message.Visibility = Visibility.Collapsed;
+                    ShowLoadingDelayed(version);
+                }
+                nextLease = await loading;
                 if (closed || version != requestId) return;
                 LoadedImage result = nextLease.Value;
                 loaded = result;
                 ApplyOrientation(preserve);
+                fitOnNextImage = false;
                 ReleaseImageLease(); imageLease = nextLease; nextLease = null;
                 surface.Opacity = 1;
-                message.Visibility = Visibility.Collapsed;
+                ShowFileName(path);
                 metadata.Text = result.PixelWidth + " × " + result.PixelHeight + "   " + FormatSize(result.FileSize) + (result.IsPreview ? "   已缩小预览" : "");
                 string extension = Path.GetExtension(path);
                 if (extension.Equals(".gif", StringComparison.OrdinalIgnoreCase) || extension.Equals(".webp", StringComparison.OrdinalIgnoreCase)) metadata.Text += "   首帧";
-                UpdateActionStates();
                 if (panelKind == "info") BuildPanel();
-                var neighbors = new List<string>();
-                if (index + 1 < files.Count) neighbors.Add(files[index + 1]);
-                if (index > 0) neighbors.Add(files[index - 1]);
-                imageCache.Preload(neighbors);
+                if (pendingMoves == null) imageLease.PreloadNeighbours(files, index, navigationDirection);
             }
             catch (Exception ex)
             {
@@ -479,6 +547,8 @@ namespace FastImageViewer
                     loaded = null;
                     surface.ClearImage(); surface.Opacity = 1;
                     ReleaseImageLease(); UpdateActionStates();
+                    if (panelKind == "info") BuildPanel();
+                    ShowFileName(path);
                     metadata.Text = "打开失败";
                     ShowMessage("无法显示「" + Path.GetFileName(path) + "」\n" + ex.Message + "\n可用方向键继续浏览，或重新打开图片。");
                 }
@@ -486,34 +556,27 @@ namespace FastImageViewer
             finally { if (nextLease != null) nextLease.Dispose(); }
         }
 
+        // Publish the filename with the corresponding pixels. Rapid navigation
+        // then avoids a separate layout pass for each intermediate loading state.
+        private void ShowFileName(string path)
+        {
+            filename.Text = Path.GetFileName(path); SetHint(filename, path);
+            folder.Text = Path.GetDirectoryName(path);
+            Title = filename.Text + " - Fast Image Viewer";
+            UpdateNavigation();
+            message.Visibility = Visibility.Collapsed;
+        }
+
         private void ApplyOrientation(bool preserveView = false)
         {
-            if (loaded == null && clipboardImage != null)
+            if (loaded != null)
             {
-                BitmapSource clipboardBitmap = clipboardImage.Bitmap;
-                if (userTurns != 0)
-                {
-                    clipboardBitmap = new TransformedBitmap(clipboardBitmap, new RotateTransform(userTurns * 90));
-                    clipboardBitmap.Freeze();
-                }
-                bool clipboardSwapped = userTurns % 2 != 0;
-                surface.SetImage(clipboardBitmap, clipboardSwapped ? clipboardImage.Height : clipboardImage.Width,
-                    clipboardSwapped ? clipboardImage.Width : clipboardImage.Height, preserveView);
-                return;
+                bool flip = loaded.ExifFlipHorizontal;
+                int turns = ExifOrientation.CombinedTurns(loaded.ExifQuarterTurns, flip, userTurns);
+                surface.SetImage(loaded.Bitmap, loaded.PixelWidth, loaded.PixelHeight, preserveView, turns, flip);
             }
-            if (loaded == null) return;
-            BitmapSource bitmap = loaded.Bitmap;
-            var transforms = new TransformGroup();
-            if (loaded.ExifQuarterTurns != 0) transforms.Children.Add(new RotateTransform(loaded.ExifQuarterTurns * 90));
-            if (loaded.ExifFlipHorizontal) transforms.Children.Add(new ScaleTransform(-1, 1));
-            if (userTurns != 0) transforms.Children.Add(new RotateTransform(userTurns * 90));
-            if (transforms.Children.Count > 0)
-            {
-                transforms.Freeze();
-                bitmap = new TransformedBitmap(bitmap, transforms); bitmap.Freeze();
-            }
-            bool swapped = ((loaded.ExifQuarterTurns + userTurns) % 2) != 0;
-            surface.SetImage(bitmap, swapped ? loaded.PixelHeight : loaded.PixelWidth, swapped ? loaded.PixelWidth : loaded.PixelHeight, preserveView);
+            else if (clipboardImage != null)
+                surface.SetImage(clipboardImage.Bitmap, clipboardImage.Width, clipboardImage.Height, preserveView, userTurns, false);
         }
 
         private void Rotate(int turns)
@@ -527,6 +590,7 @@ namespace FastImageViewer
 
         private void CancelLoad()
         {
+            pendingMoves = null;
             if (loadCancellation == null) return;
             loadCancellation.Cancel(); loadCancellation.Dispose(); loadCancellation = null;
         }
@@ -552,13 +616,13 @@ namespace FastImageViewer
 
         public async void CopyImage()
         {
-            if (!HasReadyImage || surface.Bitmap == null) return;
+            if (!HasReadyImage || !surface.HasImage) return;
             int operation = ++clipboardOperationId;
-            BitmapSource image = surface.Bitmap;
+            var snapshot = surface.DisplayPixels;
             try
             {
-                byte[] png = await Task.Run(delegate { return ClipboardImages.EncodePng(image); });
-                if (!closed && operation == clipboardOperationId) clipboard.Write(ClipboardImages.CopyData(image, png));
+                byte[] png = await Task.Run(delegate { return ClipboardImages.EncodePng(snapshot.Value); });
+                if (!closed && operation == clipboardOperationId) clipboard.Write(ClipboardImages.CopyData(snapshot.Value, png));
             }
             catch (Exception error) { if (!closed && operation == clipboardOperationId) ShowMessage("无法复制图片：" + error.Message); }
         }
@@ -582,7 +646,8 @@ namespace FastImageViewer
             }
             ClipboardImage image = ClipboardImages.Read(data);
             if (image == null) { ShowMessage("剪贴板中没有可查看的图片。"); return false; }
-            requestId++; clipboardOperationId++; CancelLoad(); imageCache.Preload(new string[0]);
+            requestId++; clipboardOperationId++; CancelLoad(); imageCache.Preload(null);
+            directorySnapshot = null;
             files = new List<string>(); index = -1; loaded = null; userTurns = 0;
             clipboardImage = image;
             try { ApplyOrientation(); ReleaseImageLease(); }
@@ -607,7 +672,7 @@ namespace FastImageViewer
         {
             previous.IsEnabled = index > 0;
             next.IsEnabled = index >= 0 && index < files.Count - 1;
-            counter.Text = files.Count == 0 ? "" : (index + 1) + " / " + files.Count;
+            counter.Text = pendingMoves != null ? "…" : files.Count == 0 ? "" : (index + 1) + " / " + files.Count;
         }
 
         private void ResetDisplay()
@@ -627,10 +692,10 @@ namespace FastImageViewer
             UpdateActionStates();
             UpdateDisplayModeStatus();
             UpdateZoomText(false);
-            zoomInput.IsEnabled = fit.IsEnabled = actual.IsEnabled = surface.Bitmap != null;
-            if (surface.Bitmap != null && surface.View.IsFit) fit.SetResourceReference(Control.BackgroundProperty, "Theme.Selected");
+            zoomInput.IsEnabled = fit.IsEnabled = actual.IsEnabled = surface.HasImage;
+            if (surface.HasImage && surface.View.IsFit) fit.SetResourceReference(Control.BackgroundProperty, "Theme.Selected");
             else fit.Background = Brushes.Transparent;
-            if (surface.Bitmap != null && !surface.View.IsFit && Math.Abs(surface.View.Scale * surface.DpiScale - 1) < 0.001) actual.SetResourceReference(Control.BackgroundProperty, "Theme.Selected");
+            if (surface.HasImage && !surface.View.IsFit && Math.Abs(surface.View.Scale * surface.DpiScale - 1) < 0.001) actual.SetResourceReference(Control.BackgroundProperty, "Theme.Selected");
             else actual.Background = Brushes.Transparent;
         }
 
@@ -657,14 +722,14 @@ namespace FastImageViewer
         {
             if (!force && zoomInput.IsKeyboardFocusWithin && zoomTextDirty) return;
             syncingZoomText = true;
-            zoomInput.Text = surface.Bitmap == null ? "" : (surface.View.Scale * surface.DpiScale * 100).ToString("0.##", CultureInfo.InvariantCulture) + "%";
+            zoomInput.Text = surface.HasImage ? (surface.View.Scale * surface.DpiScale * 100).ToString("0.##", CultureInfo.InvariantCulture) + "%" : "";
             zoomTextDirty = false;
             syncingZoomText = false;
         }
 
         private bool TryApplyZoom()
         {
-            if (surface.Bitmap == null) { UpdateZoomText(true); return false; }
+            if (!surface.HasImage) { UpdateZoomText(true); return false; }
             if (!zoomTextDirty) { UpdateZoomText(true); return true; }
             double percent;
             string value = zoomInput.Text.Trim().TrimEnd('%').Trim();
@@ -681,8 +746,14 @@ namespace FastImageViewer
         private async void ShowLoadingDelayed(int version)
         {
             await Task.Delay(150);
-            if (closed || requestId != version || loaded != null || metadata.Text != "正在打开…") return;
-            ShowMessage("正在打开图片…");
+            if (closed || requestId != version || loaded != null || message.Visibility == Visibility.Visible) return;
+            if (index < 0) ShowMessage("正在读取图片列表…");
+            else
+            {
+                ShowFileName(files[index]);
+                metadata.Text = "正在打开…";
+                ShowMessage("正在打开图片…");
+            }
         }
 
         private void ShowMessage(string text) { messageText.Text = text; message.Visibility = Visibility.Visible; }
@@ -772,8 +843,11 @@ namespace FastImageViewer
 
         public void ToggleFullscreen()
         {
+            surface.Focus();
             if (!fullscreen)
             {
+                normalChromeHidden = chromeHidden;
+                chromeHidden = false;
                 savedState = WindowState; savedStyle = WindowStyle; savedResize = ResizeMode; savedBounds = RestoreBounds;
                 WindowState = WindowState.Normal; WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize;
                 WindowState = WindowState.Maximized;
@@ -784,14 +858,23 @@ namespace FastImageViewer
                 WindowState = WindowState.Normal; WindowStyle = savedStyle; ResizeMode = savedResize;
                 if (!savedBounds.IsEmpty) { Left = savedBounds.Left; Top = savedBounds.Top; Width = savedBounds.Width; Height = savedBounds.Height; }
                 WindowState = savedState; fullscreen = false;
+                chromeHidden = normalChromeHidden;
             }
-            ApplyChrome(); surface.Focus();
+            string label = fullscreen ? "退出全屏" : "进入全屏";
+            fullscreenButton.Content = new ViewerIcon(fullscreen ? "exitFullscreen" : "fullscreen");
+            SetHint(fullscreenButton, label + "  F11");
+            AutomationProperties.SetName(fullscreenButton, label + "  F11");
+            foreach (var item in fullscreenItems) item.Header = label;
+            ApplyChrome();
         }
 
         private void ToggleChrome() { chromeHidden = !chromeHidden; ApplyChrome(); }
         private void ApplyChrome()
         {
-            root.Children[0].Visibility = root.Children[2].Visibility = fullscreen || chromeHidden ? Visibility.Collapsed : Visibility.Visible;
+            if (chromeHidden && (root.Children[0].IsKeyboardFocusWithin || root.Children[2].IsKeyboardFocusWithin))
+                surface.Focus();
+            root.Children[0].Visibility = root.Children[2].Visibility = chromeHidden ? Visibility.Collapsed : Visibility.Visible;
+            foreach (var item in toolbarItems) item.Header = chromeHidden ? "显示工具栏" : "隐藏工具栏";
         }
 
         private void OnKey(object sender, KeyEventArgs e)
@@ -800,32 +883,32 @@ namespace FastImageViewer
             bool shift = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
             if ((Keyboard.Modifiers & ModifierKeys.Alt) != 0) return;
             Key key = e.Key == Key.System ? e.SystemKey : e.Key;
+            if (e.OriginalSource is MenuItem || e.Source is MenuItem) return;
+            if (key == Key.F11) { ToggleFullscreen(); e.Handled = true; return; }
             if (e.OriginalSource is TextBox || e.Source is TextBox || zoomInput.IsKeyboardFocusWithin)
             {
                 if (key == Key.Enter) { TryApplyZoom(); surface.Focus(); e.Handled = true; }
                 else if (key == Key.Escape) { UpdateZoomText(true); surface.Focus(); e.Handled = true; }
                 return;
             }
-            if (e.OriginalSource is MenuItem || e.Source is MenuItem) return;
             if (ctrl && key == Key.O) { if (shift) OpenFolder(); else OpenFile(); }
             else if (ctrl && key == Key.C) CopyImage();
             else if (ctrl && key == Key.V) PasteImage();
             else if (ctrl && key == Key.Enter) RevealFile();
             else if (key == Key.Escape)
             {
-                if (panel.Visibility == Visibility.Visible) { panel.Visibility = Visibility.Collapsed; panelKind = null; }
+                if (panel.Visibility == Visibility.Visible) { panel.Visibility = Visibility.Collapsed; panelKind = null; surface.Focus(); }
                 else if (fullscreen) ToggleFullscreen();
                 else if (chromeHidden) { chromeHidden = false; ApplyChrome(); }
                 else return;
             }
-            else if (key == Key.F11) ToggleFullscreen();
             else if (key == Key.F1) TogglePanel("help");
             else if (ctrl && (key == Key.Left || key == Key.Right || key == Key.Up || key == Key.Down)) surface.Pan(key == Key.Left ? 60 : key == Key.Right ? -60 : 0, key == Key.Up ? 60 : key == Key.Down ? -60 : 0);
             else if (ctrl) return;
             else if (key == Key.Left || key == Key.PageUp) Navigate(-1);
             else if (key == Key.Right || key == Key.PageDown || (key == Key.Space && surface.IsKeyboardFocused)) Navigate(shift ? -1 : 1);
-            else if (key == Key.Home) ShowIndex(0);
-            else if (key == Key.End) ShowIndex(files.Count - 1);
+            else if (key == Key.Home) Navigate(Int32.MinValue);
+            else if (key == Key.End) Navigate(Int32.MaxValue);
             else if (key == Key.Add || key == Key.OemPlus) surface.Zoom(1.18);
             else if (key == Key.Subtract || key == Key.OemMinus) surface.Zoom(1 / 1.18);
             else if (key == Key.F) surface.Fit();

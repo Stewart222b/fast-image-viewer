@@ -41,9 +41,7 @@ namespace FastImageViewer.CrossTests
                 canvas.Zoom(32);
                 canvas.ToggleCheckerboard();
                 int count = CountCheckerTiles(canvas);
-                int maximum = ((int)Math.Ceiling(canvas.Bounds.Width / 8) + 1) *
-                    ((int)Math.Ceiling(canvas.Bounds.Height / 8) + 1);
-                Check(count > 0 && count <= maximum, "tiles must depend on viewport size, not scaled image: " + count);
+                Check(count == 1, "visible tiles must be submitted as one pattern fill: " + count);
                 canvas.Pan(100000, 100000);
                 Check(CountCheckerTiles(canvas) == 0, "offscreen image must not draw checker tiles");
             }

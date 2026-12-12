@@ -1,9 +1,8 @@
 using System;
-using System.IO;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
-using SkiaSharp;
+using Avalonia.Platform;
 
 namespace FastImageViewer.Desktop
 {
@@ -89,25 +88,8 @@ namespace FastImageViewer.Desktop
 
         private static WindowIcon CreateIcon()
         {
-            using (var surface = SKSurface.Create(new SKImageInfo(32, 32, SKColorType.Bgra8888, SKAlphaType.Premul)))
-            {
-                var canvas = surface.Canvas;
-                canvas.Clear(SKColors.Transparent);
-                using (var paint = new SKPaint { Color = SKColors.White, IsAntialias = true, Style = SKPaintStyle.Stroke, StrokeWidth = 2.2f, StrokeCap = SKStrokeCap.Round, StrokeJoin = SKStrokeJoin.Round })
-                {
-                    canvas.DrawRoundRect(new SKRect(5, 4, 27, 28), 3, 3, paint);
-                    canvas.DrawLine(7, 10, 25, 10, paint);
-                    canvas.DrawCircle(10, 7, 0.8f, paint);
-                    canvas.DrawLine(9, 23, 14, 17, paint);
-                    canvas.DrawLine(14, 17, 18, 21, paint);
-                    canvas.DrawLine(18, 21, 21, 18, paint);
-                    canvas.DrawLine(21, 18, 24, 23, paint);
-                }
-                using (var image = surface.Snapshot())
-            using (var data = image.Encode(SKEncodedImageFormat.Png, 100))
-            using (var stream = new MemoryStream(data.ToArray()))
+            using (var stream = AssetLoader.Open(new Uri("avares://FastImageViewer/macos/MenuBarIcon.png")))
                 return new WindowIcon(stream);
-            }
         }
 
         public void Dispose()

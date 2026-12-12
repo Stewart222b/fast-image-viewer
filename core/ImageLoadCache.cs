@@ -13,9 +13,37 @@ namespace FastImageViewer
         public sealed class Lease : IDisposable
         {
             private ImageLoadCache<T> owner;
-            private Entry entry;
+            private readonly Entry entry;
             internal Lease(ImageLoadCache<T> owner, Entry entry) { this.owner = owner; this.entry = entry; }
             public T Value { get { return entry.Value; } }
+
+            // Use the displayed size as an estimate for a sequence of similar
+            // photographs. Don't decode two neighbours that would evict each other.
+            public void PreloadNeighbours(IList<string> paths, int index, int direction)
+            {
+                var cache = owner;
+                if (cache == null) return;
+                int step = direction < 0 ? -1 : 1;
+                long slots = entry.Bytes == 0 ? 2 : cache.budget / entry.Bytes - 1;
+                lock (cache.gate)
+                {
+                    if (cache.disposed) return;
+                    cache.neighbours.Clear();
+                    for (int i = 0; i < 2 && slots > 0; i++, step = -step)
+                    {
+                        int next = index + step;
+                        if (next < 0 || next >= paths.Count) continue;
+                        slots--;
+                        string path = Path.GetFullPath(paths[next]);
+                        // A foreground hit still checks the file stamp. Don't
+                        // schedule a worker just to recheck a cached neighbour.
+                        if (!cache.entries.ContainsKey(path) && !cache.requests.ContainsKey(path))
+                            cache.neighbours.Enqueue(path);
+                    }
+                    cache.Start();
+                }
+            }
+
             public void Dispose()
             {
                 ImageLoadCache<T> cache = System.Threading.Interlocked.Exchange(ref owner, null);
@@ -26,7 +54,9 @@ namespace FastImageViewer
         internal sealed class Entry
         {
             internal T Value;
-            internal long Bytes, Access;
+            internal string Path;
+            internal long Bytes;
+            internal LinkedListNode<Entry> Idle;
             internal Stamp Stamp;
             internal int Pins;
             internal bool Retired;
@@ -57,7 +87,10 @@ namespace FastImageViewer
         private readonly Dictionary<string, Request> requests;
         private readonly LinkedList<Request> foreground = new LinkedList<Request>();
         private Queue<string> neighbours = new Queue<string>();
-        private long bytes, clock;
+        // Only unpinned entries are eligible for eviction. The oldest is always
+        // at the head, even when the cache contains thousands of small images.
+        private readonly LinkedList<Entry> idle = new LinkedList<Entry>();
+        private long bytes;
         private int generation;
         private bool working, disposed;
 
@@ -107,15 +140,19 @@ namespace FastImageViewer
 
         public void Preload(IEnumerable<string> paths)
         {
+            if (paths == null)
+            {
+                lock (gate) neighbours.Clear();
+                return;
+            }
             var candidates = new Queue<string>();
             var seen = new HashSet<string>(entries.Comparer);
-            if (paths != null)
-                foreach (string path in paths)
-                {
-                    if (String.IsNullOrWhiteSpace(path)) continue;
-                    string full = Path.GetFullPath(path);
-                    if (seen.Add(full)) candidates.Enqueue(full);
-                }
+            foreach (string path in paths)
+            {
+                if (String.IsNullOrWhiteSpace(path)) continue;
+                string full = Path.GetFullPath(path);
+                if (seen.Add(full)) candidates.Enqueue(full);
+            }
             lock (gate)
             {
                 if (disposed) return;
@@ -193,7 +230,7 @@ namespace FastImageViewer
                     Stamp stamp = ReadStamp(request.Path);
                     value = loader(request.Path); loaded = true;
                     if (!stamp.Equals(ReadStamp(request.Path))) throw new IOException("Image changed while decoding: " + request.Path);
-                    entry = new Entry { Value = value, Bytes = Math.Max(0, estimateBytes(value)), Stamp = stamp };
+                    entry = new Entry { Path = request.Path, Value = value, Bytes = Math.Max(0, estimateBytes(value)), Stamp = stamp };
                 }
                 catch (Exception ex) { failure = ex; }
                 lock (gate)
@@ -211,7 +248,6 @@ namespace FastImageViewer
                         { waiter.Completion.TrySetException(failure); waiter.Registration.Dispose(); }
                         continue;
                     }
-                    entry.Access = ++clock;
                     entry.Retired = request.Generation != generation;
                     if (!entry.Retired) { entries[request.Path] = entry; bytes += entry.Bytes; }
                     foreach (var waiter in request.Waiters)
@@ -223,7 +259,7 @@ namespace FastImageViewer
                         }
                         waiter.Registration.Dispose();
                     }
-                    if (entry.Retired && entry.Pins == 0) Destroy(entry.Value);
+                    if (entry.Pins == 0) Unpinned(entry);
                     Trim();
                 }
             }
@@ -239,36 +275,45 @@ namespace FastImageViewer
             {
                 entries.Remove(path); bytes -= entry.Bytes; Retire(entry); return null;
             }
-            entry.Access = ++clock;
             return entry;
         }
 
-        private Lease Pin(Entry entry) { entry.Pins++; entry.Access = ++clock; return new Lease(this, entry); }
+        private Lease Pin(Entry entry)
+        {
+            if (entry.Pins++ == 0 && entry.Idle != null) idle.Remove(entry.Idle);
+            return new Lease(this, entry);
+        }
+
+        private void Unpinned(Entry entry)
+        {
+            if (entry.Retired) { Destroy(entry.Value); return; }
+            if (entry.Idle == null) entry.Idle = new LinkedListNode<Entry>(entry);
+            idle.AddLast(entry.Idle);
+        }
+
         private void Release(Entry entry)
         {
             lock (gate)
             {
-                entry.Pins--;
-                if (entry.Retired && entry.Pins == 0) Destroy(entry.Value);
+                if (--entry.Pins == 0) Unpinned(entry);
                 Trim();
             }
         }
         private void Retire(Entry entry)
         {
             entry.Retired = true;
-            if (entry.Pins == 0) Destroy(entry.Value);
+            if (entry.Pins == 0)
+            {
+                idle.Remove(entry.Idle);
+                Destroy(entry.Value);
+            }
         }
         private void Trim()
         {
-            while (bytes > budget)
+            while (bytes > budget && idle.Count > 0)
             {
-                string key = null;
-                Entry oldest = null;
-                foreach (var pair in entries)
-                    if (pair.Value.Pins == 0 && (oldest == null || pair.Value.Access < oldest.Access))
-                    { key = pair.Key; oldest = pair.Value; }
-                if (oldest == null) return; // Active images may temporarily exceed the budget.
-                entries.Remove(key); bytes -= oldest.Bytes; Retire(oldest);
+                Entry oldest = idle.First.Value;
+                entries.Remove(oldest.Path); bytes -= oldest.Bytes; Retire(oldest);
             }
         }
         private void Destroy(T value)

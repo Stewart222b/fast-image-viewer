@@ -10,6 +10,7 @@ using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform.Storage;
+using FastImageViewer.Core;
 using FastImageViewer.Imaging;
 using SkiaSharp;
 
@@ -101,7 +102,7 @@ namespace FastImageViewer.Desktop
 
         public static byte[] EncodeDisplayed(SKBitmap pixels, int turns, bool flip, int userTurns)
         {
-            if (turns % 4 == 0 && !flip && userTurns % 4 == 0) return EncodePng(pixels);
+            if (!flip && ExifOrientation.CombinedTurns(turns, flip, userTurns) == 0) return EncodePng(pixels);
             using (var oriented = ImageOrientation.Apply(pixels, turns, flip, userTurns))
                 return EncodePng(oriented);
         }

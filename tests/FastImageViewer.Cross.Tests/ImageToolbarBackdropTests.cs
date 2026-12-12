@@ -109,7 +109,7 @@ namespace FastImageViewer.CrossTests
             using (var stream = new MemoryStream())
             {
                 target.Render(backdrop);
-                target.Save(stream);
+                target.Save(stream, PngBitmapEncoderOptions.Default);
                 stream.Position = 0;
                 using (var pixels = SKBitmap.Decode(stream)) return pixels.GetPixel(x, 20);
             }

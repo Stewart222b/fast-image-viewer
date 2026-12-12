@@ -114,6 +114,67 @@
     <Style Selector="MenuItem.viewerMenuItem /template/ TextBlock#PART_InputGestureText">
       <Setter Property="Foreground" Value="{DynamicResource Viewer.Muted}" />
     </Style>
+    <!-- Fluent's submenu chevron is an 8×16 filled wedge, and its check is a
+         16px filled mark. Both read heavier than the 13px menu text. -->
+    <Style Selector="MenuItem.viewerMenuItem /template/ Path#PART_ChevronPath">
+      <Setter Property="Data" Value="M 1,1.2 L 4.7,5 L 1,8.8" />
+      <Setter Property="Width" Value="7" />
+      <Setter Property="Height" Value="10" />
+      <Setter Property="Stretch" Value="Uniform" />
+      <Setter Property="Fill" Value="Transparent" />
+      <Setter Property="Stroke" Value="{DynamicResource Viewer.Muted}" />
+      <Setter Property="StrokeThickness" Value="1.15" />
+      <Setter Property="StrokeLineCap" Value="Round" />
+      <Setter Property="StrokeJoin" Value="Round" />
+      <Setter Property="Margin" Value="8,0,2,0" />
+    </Style>
+    <Style Selector="MenuItem.viewerMenuItem:selected /template/ Path#PART_ChevronPath">
+      <Setter Property="Fill" Value="Transparent" />
+      <Setter Property="Stroke" Value="{DynamicResource Viewer.Text}" />
+    </Style>
+    <Style Selector="MenuItem.viewerMenuItem:open /template/ Path#PART_ChevronPath">
+      <Setter Property="Fill" Value="Transparent" />
+      <Setter Property="Stroke" Value="{DynamicResource Viewer.Text}" />
+    </Style>
+    <Style Selector="MenuItem.viewerMenuItem:pressed /template/ Path#PART_ChevronPath">
+      <Setter Property="Fill" Value="Transparent" />
+      <Setter Property="Stroke" Value="{DynamicResource Viewer.Text}" />
+    </Style>
+    <Style Selector="MenuItem.viewerMenuItem:disabled /template/ Path#PART_ChevronPath">
+      <Setter Property="Fill" Value="Transparent" />
+      <Setter Property="Opacity" Value="0.4" />
+    </Style>
+    <Style Selector="MenuItem.viewerMenuItem:checked:toggle /template/ ContentControl#PART_ToggleIconPresenter">
+      <Setter Property="Width" Value="12" />
+      <Setter Property="Height" Value="12" />
+      <Setter Property="Margin" Value="1,0,8,0" />
+      <Setter Property="Content">
+        <Template>
+          <Path Width="11"
+                Height="11"
+                Stretch="Uniform"
+                Stroke="{Binding $parent[MenuItem].Foreground}"
+                StrokeThickness="1.35"
+                StrokeLineCap="Round"
+                StrokeJoin="Round"
+                Data="M 1.4,5.7 L 4.2,8.5 L 9.7,2.3" />
+        </Template>
+      </Setter>
+    </Style>
+    <Style Selector="MenuItem.viewerMenuItem:checked:radio /template/ ContentControl#PART_ToggleIconPresenter">
+      <Setter Property="Width" Value="12" />
+      <Setter Property="Height" Value="12" />
+      <Setter Property="Margin" Value="1,0,8,0" />
+      <Setter Property="Content">
+        <Template>
+          <Ellipse Width="4.5"
+                   Height="4.5"
+                   Fill="{Binding $parent[MenuItem].Foreground}"
+                   HorizontalAlignment="Center"
+                   VerticalAlignment="Center" />
+        </Template>
+      </Setter>
+    </Style>
     <Style Selector="ToolTip">
       <Setter Property="Background" Value="{DynamicResource Viewer.Chrome}" />
       <Setter Property="Foreground" Value="{DynamicResource Viewer.Text}" />

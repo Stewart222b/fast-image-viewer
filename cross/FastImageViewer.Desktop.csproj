@@ -6,11 +6,15 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <RootNamespace>FastImageViewer.Desktop</RootNamespace>
     <AssemblyName>FastImageViewer</AssemblyName>
-    <Version>0.4.0</Version>
+    <Version>0.5.0</Version>
     <AssemblyTitle>Fast Image Viewer</AssemblyTitle>
     <Description>Linux and macOS build of Fast Image Viewer.</Description>
-    <ApplicationIcon />
+    <ApplicationIcon Condition="'$(OS)' == 'Windows_NT'">..\src\AppIcon.ico</ApplicationIcon>
   </PropertyGroup>
+  <ItemGroup>
+    <AvaloniaResource Include="WindowIcon.png" />
+    <AvaloniaResource Include="macos\MenuBarIcon.png" />
+  </ItemGroup>
   <ItemGroup>
     <!-- The headless regression suite drives internal window and resident-controller
          plumbing directly; internals stay hidden from every other consumer. -->
@@ -27,4 +31,12 @@
     <PackageReference Include="SkiaSharp.NativeAssets.macOS" Version="3.119.4" />
     <PackageReference Include="SkiaSharp.NativeAssets.Win32" Version="3.119.4" />
   </ItemGroup>
+  <!-- RID-specific distributions compile their bridge in the packaging script.
+       Keep dotnet run on a Mac consistent with the packaged title bar. -->
+  <Target Name="BuildMacWindowBridge" AfterTargets="Build"
+          Condition="$([MSBuild]::IsOSPlatform('OSX')) and '$(RuntimeIdentifier)' == ''"
+          Inputs="macos/build-native.sh;macos/NativeAppearance.m;macos/NativeTrackpad.m;macos/NativeFullscreen.m"
+          Outputs="$(TargetDir)libFastImageViewerNative.dylib">
+    <Exec Command="if xcode-select -p &gt;/dev/null 2&gt;&amp;1; then bash macos/build-native.sh '' &quot;$(TargetDir)libFastImageViewerNative.dylib&quot;; fi" />
+  </Target>
 </Project>

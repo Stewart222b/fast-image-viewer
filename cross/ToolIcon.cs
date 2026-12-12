@@ -53,6 +53,7 @@ namespace FastImageViewer.Desktop
                     context.DrawEllipse(pen.Brush, null, new Point(8, 4.5), 0.8, 0.8);
                     break;
                 case "fullscreen": Draw(context, "M6,2 L2,2 2,6 M10,2 L14,2 14,6 M2,10 L2,14 6,14 M14,10 L14,14 10,14"); break;
+                case "exitFullscreen": Draw(context, "M2,6 L6,6 6,2 M10,2 L10,6 14,6 M2,10 L6,10 6,14 M14,10 L10,10 10,14"); break;
                 case "more":
                     for (int x = 3; x <= 13; x += 5) context.DrawEllipse(pen.Brush, null, new Point(x, 8), 1, 1);
                     break;

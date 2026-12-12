@@ -36,6 +36,13 @@ namespace FastImageViewer.CrossTests
                     var paste = items.Single(item => item.Header.ToString() == "粘贴图片");
                     Check(paste.InputGesture.Key == Key.V && paste.InputGesture.KeyModifiers ==
                         (OperatingSystem.IsMacOS() ? KeyModifiers.Meta : KeyModifiers.Control), "paste shortcut preserves platform modifier");
+                    Check(items.Any(i => i.InputGesture?.Key == Key.Enter && i.InputGesture.KeyModifiers == KeyModifiers.Control),
+                        "both menus show Ctrl+Enter for file location");
+                    var fullscreen = items.Single(i => i.InputGesture?.Key == Key.F11);
+                    window.WindowState = WindowState.FullScreen;
+                    Check((string)fullscreen.Header == "退出全屏", "menu offers exit while fullscreen");
+                    window.WindowState = WindowState.Normal;
+                    Check((string)fullscreen.Header == "进入全屏", "menu offers entry in normal mode");
                 }
 
                 for (int i = 0; i < 3; i++)

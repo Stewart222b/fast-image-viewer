@@ -21,6 +21,8 @@ trap 'rm -f "$test_binary"' EXIT HUP INT TERM
         -framework Foundation \
         -framework QuartzCore \
         "$repo_root/tests/macos-native-test.m" \
+        "$repo_root/tests/macos-fullscreen-test.m" \
+        "$repo_root/cross/macos/NativeFullscreen.m" \
         "$repo_root/cross/macos/NativeAppearance.m" \
         -o "$test_binary"
     echo "Running native appearance test"

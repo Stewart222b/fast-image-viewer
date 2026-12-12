@@ -21,6 +21,8 @@ if [[ ${#rids[@]} -eq 0 ]]; then
 fi
 
 project="$root/cross/FastImageViewer.Desktop.csproj"
+version="$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' "$project" | head -1)"
+[[ -n "$version" ]] || { echo 'Could not read project version.' >&2; exit 1; }
 for rid in "${rids[@]}"; do
   case "$rid" in
     linux-x64|linux-arm64|osx-x64|osx-arm64) ;;
@@ -34,8 +36,13 @@ for rid in "${rids[@]}"; do
   rm -rf "$out"
   dotnet publish "$project" -c Release -r "$rid" --self-contained true \
     -p:DebugType=None -p:DebugSymbols=false -o "$out"
-  cp -f "$root/cross/DIST.txt" "$out/README.txt"
-  archive="$root/artifacts/FastImageViewer-0.4.0-$rid.tar.gz"
+  if [[ "$rid" == osx-* && "$(uname -s)" == Darwin ]] && xcode-select -p >/dev/null 2>&1; then
+    arch=arm64
+    [[ "$rid" != osx-x64 ]] || arch=x86_64
+    bash "$root/cross/macos/build-native.sh" "$arch" "$out/libFastImageViewerNative.dylib"
+  fi
+  sed "s/@VERSION@/$version/g" "$root/cross/DIST.txt" > "$out/README.txt"
+  archive="$root/artifacts/FastImageViewer-$version-$rid.tar.gz"
   tar -C "$out" -czf "$archive" .
   echo "Built $archive"
 done

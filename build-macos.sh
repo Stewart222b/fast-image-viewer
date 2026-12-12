@@ -29,23 +29,29 @@ fi
 
 version="$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' "$project" | head -1)"
 [[ -n "$version" ]] || { echo 'Could not read project version.' >&2; exit 1; }
-publish="$root/artifacts/macos/publish/$rid"
 out="$root/artifacts/macos/$rid"
-app="$out/Fast Image Viewer.app"
-rm -rf "$publish" "$app"
-mkdir -p "$publish"
+mkdir -p "$out"
+work="$(mktemp -d "$out/.bundle.XXXXXXXX")"
+destination="$out/Fast Image Viewer.app"
+app="$work/Fast Image Viewer.app"
+publish="$app/Contents/Resources/runtime"
+archive="Fast-Image-Viewer-$version-$rid.zip"
+cleanup_bundle() {
+  if [[ -d "$work/previous.app" && ! -e "$destination" ]]; then
+    mv "$work/previous.app" "$destination" || return
+  fi
+  rm -rf "$work"
+}
+trap cleanup_bundle EXIT
+mkdir -p "$app/Contents/MacOS" "$publish"
 dotnet publish "$project" -c Release -r "$rid" --self-contained true -p:UseAppHost=true -p:PublishSingleFile=false -p:DebugType=None -p:DebugSymbols=false -o "$publish"
 [[ -f "$publish/FastImageViewer.dll" && -f "$publish/libhostfxr.dylib" ]] || { echo 'Publish did not produce the self-contained assembly and hostfxr.' >&2; exit 1; }
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/runtime"
-cp -R "$publish"/. "$app/Contents/Resources/runtime/"
+cp "$root/cross/macos/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 # Compile the process entry point with the installed SDK, so AppKit adopts the
 # current system window controls. hostfxr starts .NET in this same process.
 xcrun clang -arch "$arch" -isysroot "$sdk_path" -mmacosx-version-min=11.0 -O2 -Wall -Wextra -Werror \
   "$root/cross/macos/launcher.c" -o "$app/Contents/MacOS/FastImageViewer"
-xcrun clang -arch "$arch" -isysroot "$sdk_path" -mmacosx-version-min=11.0 -O2 -Wall -Wextra -Werror \
-  -dynamiclib -fobjc-arc -framework AppKit -framework QuartzCore \
-  "$root/cross/macos/NativeAppearance.m" "$root/cross/macos/NativeTrackpad.m" \
-  -Wl,-install_name,@rpath/libFastImageViewerNative.dylib -o "$app/Contents/Resources/runtime/libFastImageViewerNative.dylib"
+bash "$root/cross/macos/build-native.sh" "$arch" "$publish/libFastImageViewerNative.dylib"
 sed "s/@VERSION@/$version/g" "$root/cross/macos/Info.plist.in" > "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 # Sign native code explicitly before sealing the bundle. Managed assemblies live
@@ -55,5 +61,19 @@ while IFS= read -r -d '' binary; do
 done < <(find "$app/Contents" -type f -print0)
 codesign --force --sign - "$app"
 codesign --verify --verbose "$app"
-ditto -c -k --sequesterRsrc --keepParent "$app" "$out/Fast-Image-Viewer-$version-$rid.zip"
-echo "Built $app"
+ditto -c -k --sequesterRsrc --keepParent "$app" "$work/$archive"
+mv "$work/$archive" "$out/$archive"
+echo "Built $out/$archive"
+
+# A running viewer loads assemblies on demand. Keep its entire bundle in place
+# even on a successful rebuild. Compare canonical paths, including /private/var.
+if [[ -d "$destination" ]]; then
+  executable="$(cd "$destination" && pwd -P)/Contents/MacOS/FastImageViewer"
+  if ps -Ao comm= | grep -Fx -- "$executable" >/dev/null; then
+    echo "Left the running app unchanged. The new build is in the ZIP."
+    exit 0
+  fi
+  mv "$destination" "$work/previous.app"
+fi
+mv "$app" "$destination"
+echo "Built $destination"

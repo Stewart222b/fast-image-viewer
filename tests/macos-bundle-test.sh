@@ -7,9 +7,12 @@ root="$tmp/project with spaces"
 mkdir -p "$root/cross/macos" "$root/tests" "$tmp/bin" "$tmp/state"
 cp "$source_root/build-macos.sh" "$root/build-macos.sh"
 cp "$source_root/cross/macos/Info.plist.in" "$root/cross/macos/Info.plist.in"
+cp "$source_root/cross/macos/AppIcon.icns" "$root/cross/macos/AppIcon.icns"
 cp "$source_root/cross/macos/launcher.c" "$root/cross/macos/launcher.c"
 cp "$source_root/cross/macos/NativeAppearance.m" "$root/cross/macos/NativeAppearance.m"
 cp "$source_root/cross/macos/NativeTrackpad.m" "$root/cross/macos/NativeTrackpad.m"
+cp "$source_root/cross/macos/NativeFullscreen.m" "$root/cross/macos/NativeFullscreen.m"
+cp "$source_root/cross/macos/build-native.sh" "$root/cross/macos/build-native.sh"
 cp "$source_root/cross/FastImageViewer.Desktop.csproj" "$root/cross/FastImageViewer.Desktop.csproj"
 chmod +x "$root/build-macos.sh"
 cat > "$tmp/bin/uname" <<'SH'
@@ -60,6 +63,10 @@ cat > "$tmp/bin/file" <<'SH'
 #!/bin/sh
 case "$1" in *.dll|*.json|*.pdb|*.xml) echo 'ASCII text' ;; *) echo 'Mach-O 64-bit executable' ;; esac
 SH
+cat > "$tmp/bin/ps" <<'SH'
+#!/bin/sh
+printf '%s\n' "${RUNNING_VIEWER:-}"
+SH
 chmod +x "$tmp/bin/"*
 # The bundle script also probes $HOME/.dotnet before falling back to PATH. Point
 # HOME at the sandbox so a real SDK on the runner cannot shadow the stubs.
@@ -74,6 +81,7 @@ app="$root/artifacts/macos/osx-arm64/Fast Image Viewer.app"
 version="$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' "$root/cross/FastImageViewer.Desktop.csproj")"
 # The launcher is compiled natively for the target architecture.
 grep -q -- '-arch arm64' "$STATE/clang"
+grep -q -- 'NativeFullscreen.m' "$STATE/clang"
 # The self-contained runtime, including hostfxr, is published beside the managed assembly.
 grep -q -- '--self-contained true' "$STATE/dotnet"
 grep -q -- '-p:UseAppHost=true' "$STATE/dotnet"
@@ -84,6 +92,8 @@ grep -q -- '-p:PublishSingleFile=false' "$STATE/dotnet"
 [[ -f "$app/Contents/Resources/runtime/libFastImageViewerNative.dylib" ]]
 grep -q "<string>$version</string>" "$app/Contents/Info.plist"
 grep -q '<string>Alternate</string>' "$app/Contents/Info.plist"
+grep -q '<string>AppIcon</string>' "$app/Contents/Info.plist"
+cmp "$source_root/cross/macos/AppIcon.icns" "$app/Contents/Resources/AppIcon.icns"
 grep -q 'codesign --verify --verbose' "$STATE/tools"
 [[ -f "$root/artifacts/macos/osx-arm64/Fast-Image-Viewer-$version-osx-arm64.zip" ]]
 
@@ -96,6 +106,17 @@ if "$root/build-macos.sh" linux-x64 >/dev/null 2>&1; then exit 1; fi
 : > "$STATE/tools"
 if FAIL_PUBLISH=1 "$root/build-macos.sh" osx-x64 >/dev/null 2>&1; then echo 'publish failure was ignored' >&2; exit 1; fi
 ! grep -q 'codesign\|ditto' "$STATE/tools"
+
+# Publishing from a checkout must not remove a running app's runtime.
+touch "$app/marker"
+if FAIL_PUBLISH=1 "$root/build-macos.sh" osx-arm64 >/dev/null 2>&1; then exit 1; fi
+[[ -f "$app/marker" ]] || { echo 'failed publish removed the previous app' >&2; exit 1; }
+archive="$root/artifacts/macos/osx-arm64/Fast-Image-Viewer-$version-osx-arm64.zip"
+mv "$archive" "$archive.old"
+RUNNING_VIEWER="$(cd "$app" && pwd -P)/Contents/MacOS/FastImageViewer" "$root/build-macos.sh" osx-arm64
+[[ -f "$archive" && -f "$app/marker" ]] || { echo 'in-use app was replaced or archive not updated' >&2; exit 1; }
+"$root/build-macos.sh" osx-arm64
+[[ ! -e "$app/marker" && -f "$app/Contents/Resources/runtime/FastImageViewer.dll" ]]
 
 # An SDK without Liquid Glass headers warns but still builds the bundle.
 : > "$STATE/clang"

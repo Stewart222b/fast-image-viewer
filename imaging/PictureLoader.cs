@@ -100,7 +100,8 @@ namespace FastImageViewer.Imaging
             }
 
             var sampled = TryGetPixels(codec, scaled.Width, scaled.Height);
-            if (sampled == null) sampled = TryGetPixels(codec, width, height);
+            if (sampled == null && (scaled.Width != width || scaled.Height != height))
+                sampled = TryGetPixels(codec, width, height);
             if (sampled == null) throw new InvalidDataException("无法解码该图片。");
             if ((long)sampled.Width * sampled.Height <= DecodeBudget.MaximumPixels &&
                 (!preview || (sampled.Width <= targetWidth && sampled.Height <= targetHeight) || (long)sampled.Width * sampled.Height <= (long)targetWidth * targetHeight))
@@ -111,7 +112,10 @@ namespace FastImageViewer.Imaging
 
         private static SKBitmap TryGetPixels(SKCodec codec, int width, int height)
         {
-            var info = new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Unpremul);
+            // Preserve the codec's opacity guarantee. Skia can then skip alpha
+            // conversion and destination blending when drawing a JPEG.
+            var alpha = codec.Info.AlphaType == SKAlphaType.Opaque ? SKAlphaType.Opaque : SKAlphaType.Unpremul;
+            var info = new SKImageInfo(width, height, SKColorType.Bgra8888, alpha);
             var bitmap = new SKBitmap(info);
             SKCodecResult result;
             try

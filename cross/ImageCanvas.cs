@@ -8,6 +8,7 @@ using Avalonia.Media.Imaging;
 using Avalonia.Rendering;
 using Avalonia.Threading;
 using FastImageViewer.Core;
+using SkiaSharp;
 
 namespace FastImageViewer.Desktop
 {
@@ -26,14 +27,24 @@ namespace FastImageViewer.Desktop
 
         static ImageCanvas() { AffectsRender<ImageCanvas>(CanvasBrushProperty, CheckerDarkProperty, CheckerLightProperty); }
         private Bitmap bitmap;
+        // The window owns these pixels through its cache lease or clipboard.
+        private SKBitmap pixels;
+        private FittedImageCache fitted;
+        private int turns;
+        private bool flip;
         private bool pixelMode;
         private bool checkerboard;
+        private DrawingBrush checkerBrush;
+        private readonly Cursor arrowCursor = new Cursor(StandardCursorType.Arrow);
+        private readonly Cursor handCursor = new Cursor(StandardCursorType.Hand);
+        private readonly Cursor dragCursor = new Cursor(StandardCursorType.SizeAll);
         private bool dragging;
+        private double refineAt;
         private Point lastPoint;
         private TopLevel topLevel;
 
         public Viewport View { get { return view; } }
-        public bool HasImage { get { return bitmap != null; } }
+        public bool HasImage { get { return bitmap != null || pixels != null; } }
         public bool IsZoomAnimating { get { return wheel.IsActive; } }
         public event Action ViewChanged;
         public event Action<int> Navigate;
@@ -67,7 +78,7 @@ namespace FastImageViewer.Desktop
             wheel = new WheelZoom(view);
             Focusable = true;
             ClipToBounds = true;
-            Cursor = new Cursor(StandardCursorType.Arrow);
+            Cursor = arrowCursor;
             timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(16) };
             timer.Tick += delegate { AdvanceWheelZoom(Timestamp); };
             if (OperatingSystem.IsMacOS())
@@ -76,11 +87,28 @@ namespace FastImageViewer.Desktop
 
         public void SetImage(Bitmap image, int width, int height, bool preserveView = false)
         {
-            CancelWheelZoom();
             ReplaceBitmap(image);
+            SetImageSize(width, height, preserveView);
+        }
+
+        internal void SetPixels(SKBitmap source, int width, int height, int exifTurns, bool flipHorizontal,
+            int userTurns, bool preserveView = false)
+        {
+            ReplaceBitmap(null);
+            source.SetImmutable();
+            pixels = source;
+            flip = flipHorizontal;
+            turns = ExifOrientation.CombinedTurns(exifTurns, flip, userTurns);
+            bool swapped = (turns & 1) != 0;
+            SetImageSize(swapped ? height : width, swapped ? width : height, preserveView);
+        }
+
+        private void SetImageSize(int width, int height, bool preserveView)
+        {
+            CancelWheelZoom();
             view.DeviceScale = DpiScale;
             view.SetImage(width, height, preserveView);
-            Cursor = new Cursor(StandardCursorType.Hand);
+            Cursor = handCursor;
             Changed();
         }
 
@@ -88,9 +116,11 @@ namespace FastImageViewer.Desktop
         {
             CancelWheelZoom();
             navigation.Reset();
+            fitted?.Dispose();
+            fitted = null;
             ReplaceBitmap(null);
             dragging = false;
-            Cursor = new Cursor(StandardCursorType.Arrow);
+            Cursor = arrowCursor;
             Changed();
         }
 
@@ -114,7 +144,7 @@ namespace FastImageViewer.Desktop
         public void Zoom(double factor)
         {
             CancelWheelZoom();
-            if (bitmap == null) return;
+            if (!HasImage) return;
             view.ZoomAt(factor, Bounds.Width / 2, Bounds.Height / 2);
             Changed();
         }
@@ -122,7 +152,7 @@ namespace FastImageViewer.Desktop
         public void Pan(double x, double y)
         {
             CancelWheelZoom();
-            if (bitmap == null) return;
+            if (!HasImage) return;
             view.Pan(x, y);
             Changed();
         }
@@ -135,7 +165,8 @@ namespace FastImageViewer.Desktop
 
         public void CancelWheelZoom()
         {
-            bool active = wheel.IsActive;
+            bool active = wheel.IsActive || refineAt != 0;
+            refineAt = 0;
             wheel.Cancel();
             UpdateTimer();
             if (active) InvalidateVisual();
@@ -143,7 +174,7 @@ namespace FastImageViewer.Desktop
 
         public void ProcessWheel(double delta, Point anchor, bool navigate)
         {
-            if (bitmap == null || delta == 0) return;
+            if (!HasImage || delta == 0) return;
             if (navigate)
             {
                 CancelWheelZoom();
@@ -153,6 +184,7 @@ namespace FastImageViewer.Desktop
                 return;
             }
             navigation.Reset();
+            refineAt = 0;
             wheel.Process(delta, new ImagePoint(anchor.X, anchor.Y), Timestamp, true);
             UpdateTimer();
             Changed();
@@ -161,20 +193,27 @@ namespace FastImageViewer.Desktop
         /// <summary>Applies a macOS trackpad pan in Avalonia logical points.</summary>
         public void ProcessTrackpadPan(double deltaX, double deltaY)
         {
-            if (bitmap == null || !IsFinite(deltaX) || !IsFinite(deltaY) || (deltaX == 0 && deltaY == 0)) return;
-            CancelWheelZoom();
-            navigation.Reset();
+            if (!HasImage || !IsFinite(deltaX) || !IsFinite(deltaY) || (deltaX == 0 && deltaY == 0)) return;
             view.Pan(deltaX, deltaY);
-            Changed();
+            TrackpadChanged();
         }
 
         /// <summary>Applies one incremental macOS trackpad magnification.</summary>
         public void ProcessTrackpadMagnify(double magnification, Point anchor)
         {
-            if (bitmap == null || !IsFinite(magnification) || magnification <= -1 || !IsFinite(anchor.X) || !IsFinite(anchor.Y)) return;
-            CancelWheelZoom();
-            navigation.Reset();
+            if (!HasImage || !IsFinite(magnification) || magnification <= -1 || !IsFinite(anchor.X) || !IsFinite(anchor.Y)) return;
             view.ZoomAt(1 + magnification, anchor.X, anchor.Y);
+            TrackpadChanged();
+        }
+
+        private void TrackpadChanged()
+        {
+            wheel.Cancel();
+            navigation.Reset();
+            // Match wheel interaction: filter quickly while moving, then
+            // redraw at full quality without applying any further movement.
+            refineAt = Timestamp + WheelZoom.Duration;
+            UpdateTimer();
             Changed();
         }
 
@@ -191,13 +230,31 @@ namespace FastImageViewer.Desktop
 
         public override void Render(DrawingContext context)
         {
-            context.FillRectangle(CanvasBrush, new Rect(Bounds.Size));
-            if (bitmap == null) return;
+            var viewport = new Rect(Bounds.Size);
             var rect = new Rect(view.OffsetX, view.OffsetY, view.ImageWidth * view.Scale, view.ImageHeight * view.Scale);
-            if (checkerboard) DrawChecker(context, rect);
+            if (!HasImage || !rect.Intersects(viewport))
+            {
+                context.FillRectangle(CanvasBrush, viewport);
+                return;
+            }
+            bool opaque = pixels?.AlphaType == SKAlphaType.Opaque;
+            if (!opaque || !rect.Contains(viewport)) context.FillRectangle(CanvasBrush, viewport);
+            if (checkerboard && !opaque) DrawChecker(context, rect);
             var mode = pixelMode
                 ? BitmapInterpolationMode.None
-                : (wheel.IsActive ? BitmapInterpolationMode.LowQuality : BitmapInterpolationMode.HighQuality);
+                : (wheel.IsActive || dragging || refineAt != 0 ? BitmapInterpolationMode.LowQuality : BitmapInterpolationMode.HighQuality);
+            DrawPicture(context, rect, mode);
+        }
+
+        private void DrawPicture(DrawingContext context, Rect rect, BitmapInterpolationMode mode)
+        {
+            if (pixels != null)
+            {
+                var cache = view.IsFit && mode == BitmapInterpolationMode.HighQuality
+                    ? fitted ??= new FittedImageCache() : null;
+                context.Custom(new PictureDrawOperation(pixels, rect, turns, flip, mode, cache));
+                return;
+            }
             // Setting the attached property during Render invalidates the visual and aborts the pass.
             using (context.PushRenderOptions(new RenderOptions { BitmapInterpolationMode = mode }))
                 context.DrawImage(bitmap, rect);
@@ -221,6 +278,8 @@ namespace FastImageViewer.Desktop
         {
             if (topLevel != null) topLevel.ScalingChanged -= OnScalingChanged;
             topLevel = null;
+            fitted?.Dispose();
+            fitted = null;
             CancelWheelZoom();
             base.OnDetachedFromVisualTree(e);
         }
@@ -244,7 +303,7 @@ namespace FastImageViewer.Desktop
         protected override void OnPointerWheelChanged(PointerWheelEventArgs e)
         {
             base.OnPointerWheelChanged(e);
-            if (bitmap == null) return;
+            if (!HasImage) return;
             double steps = e.Delta.Y;
             if (Math.Abs(steps) < 1e-9) steps = e.Delta.X;
             ProcessWheel(steps * 120.0, e.GetPosition(this), e.KeyModifiers.HasFlag(KeyModifiers.Shift));
@@ -264,7 +323,7 @@ namespace FastImageViewer.Desktop
                 e.Handled = true;
                 return;
             }
-            if (bitmap == null || !properties.IsLeftButtonPressed) return;
+            if (!HasImage || !properties.IsLeftButtonPressed) return;
             if (e.ClickCount == 2)
             {
                 dragging = false;
@@ -276,7 +335,7 @@ namespace FastImageViewer.Desktop
                 lastPoint = point.Position;
                 e.Pointer.Capture(this);
                 dragging = true;
-                Cursor = new Cursor(StandardCursorType.SizeAll);
+                Cursor = dragCursor;
             }
             e.Handled = true;
         }
@@ -289,7 +348,7 @@ namespace FastImageViewer.Desktop
             double dx = point.X - lastPoint.X;
             double dy = point.Y - lastPoint.Y;
             lastPoint = point;
-            if (bitmap == null) return;
+            if (!HasImage) return;
             view.Pan(dx, dy);
             Changed();
         }
@@ -299,30 +358,38 @@ namespace FastImageViewer.Desktop
             base.OnPointerReleased(e);
             if (e.InitialPressMouseButton == MouseButton.Left)
             {
+                if (dragging) InvalidateVisual();
                 dragging = false;
                 e.Pointer.Capture(null);
-                Cursor = bitmap == null ? new Cursor(StandardCursorType.Arrow) : new Cursor(StandardCursorType.Hand);
+                Cursor = HasImage ? handCursor : arrowCursor;
             }
         }
 
         protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e)
         {
+            if (dragging) InvalidateVisual();
             dragging = false;
-            Cursor = bitmap == null ? new Cursor(StandardCursorType.Arrow) : new Cursor(StandardCursorType.Hand);
+            Cursor = HasImage ? handCursor : arrowCursor;
             base.OnPointerCaptureLost(e);
         }
 
         private void AdvanceWheelZoom(double timestamp)
         {
             bool changed = wheel.Tick(timestamp);
+            if (refineAt != 0 && timestamp >= refineAt)
+            {
+                refineAt = 0;
+                InvalidateVisual();
+            }
             UpdateTimer();
             if (changed) Changed();
         }
 
         private void UpdateTimer()
         {
-            if (wheel.IsActive && !timer.IsEnabled) timer.Start();
-            else if (!wheel.IsActive && timer.IsEnabled) timer.Stop();
+            bool active = wheel.IsActive || refineAt != 0;
+            if (active && !timer.IsEnabled) timer.Start();
+            else if (!active && timer.IsEnabled) timer.Stop();
         }
 
         private void Changed()
@@ -334,7 +401,7 @@ namespace FastImageViewer.Desktop
         /// <summary>Draws only image pixels that geometrically overlap a toolbar band.</summary>
         internal void DrawToolbarImage(DrawingContext context, Rect strip, bool bottom = false)
         {
-            if (bitmap == null || strip.Width <= 0 || strip.Height <= 0 || view.Scale <= 0) return;
+            if (!HasImage || strip.Width <= 0 || strip.Height <= 0 || view.Scale <= 0) return;
             double bandY = bottom ? view.ViewportHeight : -strip.Height;
             var band = new Rect(0, bandY, Math.Min(strip.Width, view.ViewportWidth), strip.Height);
             var image = new Rect(view.OffsetX, view.OffsetY,
@@ -342,46 +409,48 @@ namespace FastImageViewer.Desktop
             var intersection = image.Intersect(band);
             if (intersection.Width <= 0 || intersection.Height <= 0) return;
 
-            // View coordinates use the source image's logical dimensions. The
-            // decoded bitmap may be downsampled, so translate by its actual ratio.
-            double bitmapRatioX = bitmap.Size.Width / view.ImageWidth;
-            double bitmapRatioY = bitmap.Size.Height / view.ImageHeight;
-            var source = new Rect(
-                (intersection.X - image.X) / view.Scale * bitmapRatioX,
-                (intersection.Y - image.Y) / view.Scale * bitmapRatioY,
-                intersection.Width / view.Scale * bitmapRatioX,
-                intersection.Height / view.Scale * bitmapRatioY);
-            var destination = new Rect(intersection.X, intersection.Y - bandY,
-                intersection.Width, intersection.Height);
-            context.DrawImage(bitmap, source, destination);
+            // Use the same transform as the stage. Clipping in toolbar space
+            // also covers rotated and mirrored previews without resampling a strip.
+            using (context.PushClip(new Rect(intersection.X, intersection.Y - bandY, intersection.Width, intersection.Height)))
+                DrawPicture(context, new Rect(image.X, image.Y - bandY, image.Width, image.Height), BitmapInterpolationMode.LowQuality);
         }
 
         private void ReplaceBitmap(Bitmap image)
         {
             if (bitmap != null) bitmap.Dispose();
             bitmap = image;
+            pixels = null;
         }
 
         private void DrawChecker(DrawingContext context, Rect rect)
         {
             Rect visible = rect.Intersect(new Rect(Bounds.Size));
             if (visible.Width <= 0 || visible.Height <= 0) return;
-            using (context.PushClip(visible))
+            if (checkerBrush == null)
             {
-                const double size = 8;
-                int x0 = (int)Math.Floor(visible.X / size);
-                int y0 = (int)Math.Floor(visible.Y / size);
-                int x1 = (int)Math.Ceiling(visible.Right / size);
-                int y1 = (int)Math.Ceiling(visible.Bottom / size);
-                for (int y = y0; y < y1; y++)
+                var tile = new DrawingGroup();
+                using (var drawing = tile.Open())
                 {
-                    for (int x = x0; x < x1; x++)
-                    {
-                        var color = ((x + y) & 1) == 0 ? CheckerDark : CheckerLight;
-                        context.FillRectangle(color, new Rect(x * size, y * size, size, size));
-                    }
+                    drawing.FillRectangle(CheckerDark, new Rect(0, 0, 16, 16));
+                    drawing.FillRectangle(CheckerLight, new Rect(8, 0, 8, 8));
+                    drawing.FillRectangle(CheckerLight, new Rect(0, 8, 8, 8));
                 }
+                checkerBrush = new DrawingBrush(tile)
+                {
+                    TileMode = TileMode.Tile,
+                    DestinationRect = new RelativeRect(0, 0, 16, 16, RelativeUnit.Absolute)
+                };
             }
+            // Anchor the pattern to the viewport, even as the image edges move.
+            using (context.PushClip(visible))
+                context.FillRectangle(checkerBrush, new Rect(Bounds.Size));
+        }
+
+        protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+        {
+            base.OnPropertyChanged(change);
+            if (change.Property == CheckerDarkProperty || change.Property == CheckerLightProperty)
+                checkerBrush = null;
         }
 
         private static double Timestamp { get { return (double)Stopwatch.GetTimestamp() / Stopwatch.Frequency; } }

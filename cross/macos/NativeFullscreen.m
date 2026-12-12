@@ -1,0 +1,133 @@
+#import <AppKit/AppKit.h>
+#import <objc/runtime.h>
+
+// In fullscreen AppKit moves the system buttons into a separate, auto-hiding
+// window. Keep a second set of standard AppKit buttons on our own toolbar.
+// Leave the window's delegate and its normal title bar under Avalonia's control.
+static char FIVFullscreenKey;
+typedef NS_ENUM(NSInteger, FIVAction) {
+    FIVNone, FIVReverse, FIVMinimize, FIVClose
+};
+
+@interface FIVFullscreen : NSObject
+@property (weak) NSWindow *window;
+@property (strong) NSView *controls;
+@property BOOL visible;
+@property BOOL fullscreen;
+@property BOOL transitioning;
+@property FIVAction pending;
+@end
+
+@implementation FIVFullscreen
+- (instancetype)initWithWindow:(NSWindow *)window
+{
+    self = [super init];
+    if (!self) return nil;
+    _window = window;
+    _fullscreen = (window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    [center addObserver:self selector:@selector(begin:) name:NSWindowWillEnterFullScreenNotification object:window];
+    [center addObserver:self selector:@selector(begin:) name:NSWindowWillExitFullScreenNotification object:window];
+    [center addObserver:self selector:@selector(finish:) name:NSWindowDidEnterFullScreenNotification object:window];
+    [center addObserver:self selector:@selector(finish:) name:NSWindowDidExitFullScreenNotification object:window];
+    return self;
+}
+
+- (void)updateControls
+{
+    if (!_fullscreen || _transitioning || !_visible) {
+        [_controls removeFromSuperview];
+        _controls = nil;
+        return;
+    }
+    NSView *content = self.window.contentView;
+    if (_controls || !content) return;
+    CGFloat y = content.isFlipped ? 0 : NSHeight(content.bounds) - 40;
+    _controls = [[NSView alloc] initWithFrame:NSMakeRect(0, y, 88, 40)];
+    _controls.identifier = @"FastImageViewer.FullscreenControls";
+    _controls.autoresizingMask = NSViewMaxXMargin | (content.isFlipped ? NSViewMaxYMargin : NSViewMinYMargin);
+    _controls.wantsLayer = YES;
+    NSWindowStyleMask style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+        NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+    NSWindowButton kinds[] = { NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton };
+    NSArray *titles = @[@"关闭窗口", @"最小化窗口", @"退出全屏"];
+    for (NSInteger i = 0; i < 3; i++) {
+        NSButton *button = [NSWindow standardWindowButton:kinds[i] forStyleMask:style];
+        NSSize size = button.frame.size;
+        // Use the spacing of this SDK's actual window widgets.
+        CGFloat center = 19 + i * (size.width >= 14 ? 23 : 20);
+        [button setFrameOrigin:NSMakePoint(center - size.width / 2, 20 - size.height / 2)];
+        [_controls addSubview:button];
+        button.tag = kinds[i];
+        button.target = self;
+        button.action = @selector(pressed:);
+        button.toolTip = titles[i];
+        [button setAccessibilityLabel:titles[i]];
+    }
+    [content addSubview:_controls positioned:NSWindowAbove relativeTo:nil];
+}
+
+- (void)pressed:(NSButton *)sender
+{
+    if (_transitioning || !_fullscreen) return;
+    // Miniaturizing a fullscreen Space has no effect. Close from normal mode
+    // too, so the keep-running preference can hide and reopen a normal window.
+    if (sender.tag == NSWindowMiniaturizeButton) _pending = FIVMinimize;
+    if (sender.tag == NSWindowCloseButton) _pending = FIVClose;
+    [self.window toggleFullScreen:nil];
+}
+
+- (void)begin:(NSNotification *)note
+{
+    _transitioning = YES;
+    _fullscreen = [note.name isEqualToString:NSWindowWillEnterFullScreenNotification];
+    [self updateControls];
+}
+
+- (void)finish:(NSNotification *)note
+{
+    _fullscreen = [note.name isEqualToString:NSWindowDidEnterFullScreenNotification];
+    _transitioning = NO;
+    [self updateControls];
+    FIVAction action = _pending;
+    _pending = FIVNone;
+    if (action == FIVNone) return;
+
+    // Wait until AppKit and Avalonia have both processed the notification.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSWindow *window = self.window;
+        if (!window || self.transitioning) return;
+        if (action == FIVReverse) [window toggleFullScreen:nil];
+        else if (action == FIVMinimize) [window performMiniaturize:nil];
+        else if (action == FIVClose) [window performClose:nil];
+    });
+}
+@end
+
+__attribute__((visibility("default"))) int FIVSetToolbarVisible(void *handle, int visible)
+{
+    NSWindow *window = (__bridge NSWindow *)handle;
+    if (![window isKindOfClass:NSWindow.class]) return 0;
+    FIVFullscreen *state = objc_getAssociatedObject(window, &FIVFullscreenKey);
+    if (!state) {
+        state = [[FIVFullscreen alloc] initWithWindow:window];
+        objc_setAssociatedObject(window, &FIVFullscreenKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    state.visible = visible != 0;
+    [state updateControls];
+    return 1;
+}
+
+__attribute__((visibility("default"))) int FIVDeferFullscreenCommand(void *handle, int exitOnly)
+{
+    if (!handle) return 0;
+    FIVFullscreen *state = objc_getAssociatedObject((__bridge id)handle, &FIVFullscreenKey);
+    if (!state.transitioning) return 0;
+    // F11 toggles the requested state. Escape always means exit, even when
+    // held down or pressed before the native green-button animation completes.
+    if (state.pending == FIVNone || state.pending == FIVReverse) {
+        BOOL reverse = exitOnly ? state.fullscreen : state.pending == FIVNone;
+        state.pending = reverse ? FIVReverse : FIVNone;
+    }
+    return 1;
+}

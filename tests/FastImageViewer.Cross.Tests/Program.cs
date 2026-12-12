@@ -25,6 +25,11 @@ namespace FastImageViewer.CrossTests
                 .UseSkia()
                 .UseHeadless(new Avalonia.Headless.AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false })
                 .SetupWithoutStarting();
+            if (Array.IndexOf(args, "--benchmark-viewer") >= 0)
+            {
+                ViewerBenchmarks.Run(args[0], Array.IndexOf(args, "--metal") >= 0);
+                return 0;
+            }
             samples = Path.Combine(args[0], "samples");
             Directory.CreateDirectory(samples);
             Run("theme appearance, view preservation and persistence", () => ThemeAppearanceTests.RunAll(args[0]));
@@ -33,7 +38,18 @@ namespace FastImageViewer.CrossTests
             Run("macOS keep-running preference and window lifecycle", delegate { ResidentLifecycleTests.RunAll(args[0]); });
             Run("macOS unified toolbar layout and interaction roles", UnifiedChromeTests.RunAll);
             Run("fullscreen chrome visibility and native state transitions", FullscreenChromeTests.RunAll);
+            Run("fullscreen and normal window keep independent toolbars", FullscreenChromeTests.ModeVisibility);
+            Run("resizing and editing zoom preserve fit and manual scale", FullscreenChromeTests.ZoomEditing);
+            Run("fullscreen keys and panel focus in a compact window", FullscreenChromeTests.KeyboardAndLayout);
             Run("image sampled toolbar backdrop", ImageToolbarBackdropTests.RunAll);
+            Run("render all EXIF and user rotations with alpha", PictureRenderingTests.Orientations);
+            Run("one-pass orientation export preserves padded rows and alpha", PictureRenderingTests.ExportPixels);
+            Run("render tiled checkerboard with moving image and changing theme", PictureRenderingTests.Checkerboard);
+            Run("render rotated and mirrored preview into both toolbar bands", PictureRenderingTests.Toolbar);
+            Run("fit cache tracks source, rotation, size and zoom", PictureRenderingTests.FitAndZoom);
+            Run("fractional fit matches direct rendering across DPI scales", PictureRenderingTests.FractionalFit);
+            Run("pinch settles to full quality at the same position", PictureRenderingTests.GestureQuality);
+            Run("deferred drawing survives fit-cache eviction", PictureRenderingTests.Lifetime);
             Run("macOS trackpad pan and pinch", TrackpadTests.RunAll);
             Run("toolbar and canvas menus reopen", MenuRegressionTests.TestMoreMenuAndCanvasContextMenu);
             Run("shared image-cache regressions", delegate { ImageLoadCacheTests.RunAll(args[0]); });
@@ -46,6 +62,8 @@ namespace FastImageViewer.CrossTests
             Run("platform path identity and case-distinct files", TestPathIdentity);
             Run("supported file extensions", TestExtensions);
             Run("directory listing", TestDirectory);
+            Run("selected file precedes folder scan, cancellation and mixed inputs", TestSelectedFile);
+            Run("unchanged folder reuse and directory invalidation", TestDirectorySnapshot);
             Run("decode budget", TestBudget);
             Run("exif orientation map", TestExifMap);
             foreach (int delta in new[] { 1, 15, 30, 60, 120 })
@@ -88,6 +106,8 @@ namespace FastImageViewer.CrossTests
             Run("clipboard failure, text focus and closed response", DesktopWorkflowTests.TestClipboardFailureAndFocus);
             Run("WebP folder browsing and natural order", delegate { DesktopWorkflowTests.TestWebpDirectory(samples); });
             Run("clipboard file priority and keep-view navigation", delegate { DesktopWorkflowTests.TestFileClipboardAndNavigation(samples); });
+            Run("navigation during discovery and superseded file lists", () => DesktopWorkflowTests.TestOpeningAndNavigation(samples));
+            Run("clipboard snapshot and late decode during navigation", () => DesktopWorkflowTests.TestClipboardDuringNavigation(samples));
             Run("pixel preparation direct copy and lifetime", PixelPreparationTests.TestDirectCopy);
             Run("pixel preparation orientation and transparency", PixelPreparationTests.TestTransforms);
             Run("pixel preparation format fallback", PixelPreparationTests.TestFormatFallback);
@@ -314,6 +334,57 @@ namespace FastImageViewer.CrossTests
             Check(listed.Count == 2, "directory keeps supported files");
             Check(Path.GetFileName(listed[0]) == "a.jpg", "natural name order");
             Check(ImageFiles.InDirectory(Path.Combine(directory, "b.png")).Count == 2, "file path discovers siblings");
+        }
+
+        private static void TestSelectedFile()
+        {
+            var token = System.Threading.CancellationToken.None;
+            var directory = Directory.CreateDirectory(Path.GetFullPath(Path.Combine(samples, "folder.jpg"))).FullName;
+            string selected = Path.Combine(directory, "photo10.png");
+            string previous = Path.Combine(directory, "photo2.png");
+            File.WriteAllBytes(selected, Array.Empty<byte>());
+            var initial = ImageFileList.Open(new[] { selected }, token);
+            Check(initial.NeedsSiblings && initial.Files.Count == 1 && initial.Files[0] == selected,
+                "explicit file is available without waiting for siblings");
+            File.WriteAllBytes(previous, Array.Empty<byte>());
+            var full = initial.WithSiblings(token);
+            Check(full.Index == 1 && full.Files[0] == previous && full.Files[1] == selected && initial.Files.Count == 1,
+                "directory scan publishes a separate naturally sorted list");
+            var folder = ImageFileList.Open(new[] { directory }, token);
+            Check(!folder.NeedsSiblings && folder.Files.Count == 2, "a directory with an image suffix is still a folder");
+            var mixed = ImageFileList.Open(new[] { selected, directory, previous }, token);
+            Check(!mixed.NeedsSiblings && mixed.Files.Count == 2 && mixed.Files[0] == previous,
+                "directory plus selected files is deduplicated");
+            try
+            {
+                initial.WithSiblings(new System.Threading.CancellationToken(true));
+                throw new Exception("canceled scan returned a result");
+            }
+            catch (OperationCanceledException) { }
+        }
+
+        private static void TestDirectorySnapshot()
+        {
+            var token = System.Threading.CancellationToken.None;
+            string folder = Directory.CreateDirectory(Path.GetFullPath(Path.Combine(samples, "folder-snapshot"))).FullName;
+            string first = Path.Combine(folder, "1.jpg"), last = Path.Combine(folder, "10.jpg"), middle = Path.Combine(folder, "2.jpg");
+            File.Delete(middle);
+            File.WriteAllBytes(first, Array.Empty<byte>());
+            File.WriteAllBytes(last, Array.Empty<byte>());
+            var list = ImageFileList.Open(new[] { first }, token).WithSiblings(token);
+            var again = ImageFileList.Open(new[] { last }, token, list);
+            Check(!again.NeedsSiblings && again.Files == list.Files && again.Index == 1, "repeated open must reuse sorted siblings");
+            var mixed = ImageFileList.Open(new[] { first, last }, token);
+            Check(ImageFileList.Open(new[] { last }, token, mixed).NeedsSiblings, "explicit subset cannot be reused as a directory");
+            var stamp = Directory.GetLastWriteTimeUtc(folder);
+            File.WriteAllBytes(middle, Array.Empty<byte>());
+            Directory.SetLastWriteTimeUtc(folder, stamp);
+            Check(ImageFileList.Open(new[] { middle }, token, list).NeedsSiblings, "unlisted file must trigger a new scan");
+            // Force a distinct timestamp even on filesystems with coarse time resolution.
+            Directory.SetLastWriteTimeUtc(folder, stamp.AddMinutes(-1));
+            var changed = ImageFileList.Open(new[] { last }, token, list);
+            Check(changed.NeedsSiblings && changed.WithSiblings(token).Index == 2, "a changed directory must be rescanned");
+            Check(ImageFileList.Open(new[] { folder }, token, list).Files.Count == 3, "opening the folder always refreshes it");
         }
 
         private static void TestBudget()
@@ -746,7 +817,7 @@ namespace FastImageViewer.CrossTests
             offset += 12;
         }
 
-        private static byte[] InsertExif(byte[] jpeg, ushort orientation)
+        internal static byte[] InsertExif(byte[] jpeg, ushort orientation)
         {
             if (jpeg.Length < 2 || jpeg[0] != 0xFF || jpeg[1] != 0xD8) throw new Exception("missing JPEG SOI");
             byte[] tiff = new byte[26];

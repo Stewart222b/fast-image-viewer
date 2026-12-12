@@ -15,6 +15,8 @@ public static class MacNativeAppearance
     private static IntPtr _library;
     private static ApplyGlassDelegate _applyGlass;
     private static SetAppearanceDelegate _setAppearance;
+    private static WindowCommandDelegate _setToolbarVisible;
+    private static WindowCommandDelegate _deferFullscreen;
 
     /// <summary>Wraps Avalonia's native content hierarchy in NSGlassEffectView
     /// when supported and when macOS transparency reduction is disabled.</summary>
@@ -33,6 +35,22 @@ public static class MacNativeAppearance
             return;
         try { _setAppearance(handle, dark.HasValue ? (dark.Value ? 2 : 1) : 0); }
         catch { }
+    }
+
+    internal static bool SetToolbarVisible(Window window, bool visible)
+    {
+        if (!TryGetWindow(window, out var handle) || !TryLoad() || _setToolbarVisible == null) return false;
+        try { return _setToolbarVisible(handle, visible ? 1 : 0) != 0; }
+        catch { return false; }
+    }
+
+    // AppKit cannot reverse the animation mid-flight. Its completion
+    // notification will perform the final requested action instead.
+    internal static bool DeferFullscreenCommand(Window window, bool exitOnly)
+    {
+        if (!TryGetWindow(window, out var handle) || !TryLoad() || _deferFullscreen == null) return false;
+        try { return _deferFullscreen(handle, exitOnly ? 1 : 0) != 0; }
+        catch { return false; }
     }
 
     private static bool TryGetWindow(Window window, out IntPtr handle)
@@ -68,6 +86,12 @@ public static class MacNativeAppearance
                 {
                     _applyGlass = Marshal.GetDelegateForFunctionPointer<ApplyGlassDelegate>(apply);
                     _setAppearance = Marshal.GetDelegateForFunctionPointer<SetAppearanceDelegate>(appearance);
+                    if (NativeLibrary.TryGetExport(_library, "FIVSetToolbarVisible", out var visible) &&
+                        NativeLibrary.TryGetExport(_library, "FIVDeferFullscreenCommand", out var defer))
+                    {
+                        _setToolbarVisible = Marshal.GetDelegateForFunctionPointer<WindowCommandDelegate>(visible);
+                        _deferFullscreen = Marshal.GetDelegateForFunctionPointer<WindowCommandDelegate>(defer);
+                    }
                     return true;
                 }
                 NativeLibrary.Free(_library);
@@ -89,4 +113,7 @@ public static class MacNativeAppearance
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int SetAppearanceDelegate(IntPtr window, int appearance);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int WindowCommandDelegate(IntPtr window, int value);
 }

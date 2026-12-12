@@ -16,6 +16,7 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Platform;
 using Avalonia.Platform.Storage;
 using Avalonia.Styling;
 using FastImageViewer.Imaging;
@@ -56,6 +57,10 @@ namespace FastImageViewer.Desktop
         private Border message;
         private Border panel;
         private Control toolbar;
+        private Border nativeTitleStrip;
+        private Button fullscreenButton;
+        private readonly List<MenuItem> fullscreenItems = new List<MenuItem>();
+        private readonly List<MenuItem> toolbarItems = new List<MenuItem>();
         private Grid toolbarHost;
         private Border toolbarTint;
         private ImageToolbarBackdrop toolbarBackdrop;
@@ -69,16 +74,20 @@ namespace FastImageViewer.Desktop
         private Button actual;
         private ContextMenu commandMenu;
         private List<string> files = new List<string>();
+        private ImageFileList directorySnapshot;
         private Picture loaded;
         private SKBitmap clipboardImage;
         private int clipboardWidth, clipboardHeight;
         private bool clipboardIsPreview;
         private readonly IViewerClipboard clipboard;
         private bool preserveZoom;
+        private bool fitOnNextImage;
         private readonly List<MenuItem> preserveItems = new List<MenuItem>();
         private readonly List<MenuItem> copyImageItems = new List<MenuItem>();
         private readonly List<MenuItem> revealItems = new List<MenuItem>();
         private int index = -1;
+        private int navigationDirection = 1;
+        private List<int> pendingMoves;
         private int requestId;
         private int userTurns;
         private bool? displayedPixelMode;
@@ -86,6 +95,7 @@ namespace FastImageViewer.Desktop
         private bool zoomTextDirty;
         private bool closed;
         private bool chromeHidden;
+        private bool normalChromeHidden;
         private WindowState fullscreenReturnState = WindowState.Normal;
         private string panelKind;
         internal bool ResidentEnabled { get { return residentEnabled; } }
@@ -109,6 +119,13 @@ namespace FastImageViewer.Desktop
             imageCache = new ImageLoadCache<Picture>(PictureLoader.Load,
                 image => (long)image.Pixels.RowBytes * image.Pixels.Height, image => image.Dispose());
             Title = "Fast Image Viewer";
+            // Let Finder and Dock select the right scale and mask from the bundle.
+            // Unbundled windows use a smaller, pre-rounded PNG.
+            if (!OperatingSystem.IsMacOS() || AppContext.BaseDirectory.IndexOf(".app/Contents/", StringComparison.Ordinal) < 0)
+            {
+                using (var stream = AssetLoader.Open(new Uri("avares://FastImageViewer/WindowIcon.png")))
+                    Icon = new WindowIcon(stream);
+            }
             Width = 1100;
             Height = 760;
             MinWidth = 700;
@@ -147,6 +164,15 @@ namespace FastImageViewer.Desktop
             toolbarHost.Children.Add(toolbarTint);
             toolbarHost.Children.Add(toolbar);
             root.Children.Add(toolbarHost);
+            if (OperatingSystem.IsMacOS())
+            {
+                // The traffic lights stay in the window even with T pressed.
+                // Keep a draggable area above the image in normal mode only.
+                nativeTitleStrip = new Border { Height = 40, IsVisible = false };
+                BindResource(nativeTitleStrip, Border.BackgroundProperty, "Canvas");
+                WindowDecorationProperties.SetElementRole(nativeTitleStrip, WindowDecorationsElementRole.TitleBar);
+                root.Children.Add(nativeTitleStrip);
+            }
 
             var stage = new Grid();
             stage.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1, GridUnitType.Star)));
@@ -217,6 +243,7 @@ namespace FastImageViewer.Desktop
                     if (OperatingSystem.IsMacOS())
                     {
                         nativeGlass = MacNativeAppearance.TryApply(this);
+                        MacNativeAppearance.SetToolbarVisible(this, !chromeHidden);
                         macTrackpadScroll = MacTrackpadScroll.Attach(this, canvas);
                         // The native glass surface only composites when Avalonia also
                         // drives the window blur path, so keep AcrylicBlur while the
@@ -306,7 +333,9 @@ namespace FastImageViewer.Desktop
             zoomInput.Padding = new Thickness(2, 0);
             ToolTip.SetTip(zoomInput, "输入缩放百分比，按 Enter 应用");
             zoomInput.GotFocus += delegate { zoomInput.SelectAll(); };
-            zoomInput.TextChanged += delegate { if (!syncingZoomText) zoomTextDirty = true; };
+            // TextChanged is posted after rendering, when the synchronization
+            // guard has already been released. TextChanging is synchronous.
+            zoomInput.TextChanging += delegate { if (!syncingZoomText) zoomTextDirty = true; };
             zoomInput.LostFocus += delegate { TryApplyZoom(); };
             left.Children.Add(zoomInput);
             left.Children.Add(ToolButton("plus", "放大  +", delegate { canvas.Zoom(1.18); }));
@@ -324,7 +353,8 @@ namespace FastImageViewer.Desktop
             if (OperatingSystem.IsMacOS())
                 WindowDecorationProperties.SetElementRole(right, WindowDecorationsElementRole.User);
             right.Children.Add(ToolButton("info", "图片信息  I", delegate { TogglePanel("info"); }));
-            right.Children.Add(ToolButton("fullscreen", "全屏 / 返回窗口  F11", ToggleFullscreen));
+            fullscreenButton = ToolButton("fullscreen", "进入全屏  F11", ToggleFullscreen);
+            right.Children.Add(fullscreenButton);
             Button more = null;
             more = ToolButton("more", "更多操作", delegate { more.ContextMenu.Open(more); });
             // A ContextMenu can only open on its attached control; the canvas has its own.
@@ -402,7 +432,7 @@ namespace FastImageViewer.Desktop
             copyImage.Click += delegate { _ = CopyImage(); };
             copyImageItems.Add(copyImage);
             menu.Items.Add(copyImage);
-            var reveal = MenuItem(OperatingSystem.IsMacOS() ? "在访达中显示" : "在文件管理器中定位", null, loaded != null);
+            var reveal = MenuItem(OperatingSystem.IsMacOS() ? "在访达中显示" : "在文件管理器中定位", "Ctrl+Enter", loaded != null);
             reveal.Click += delegate { RevealFile(); };
             revealItems.Add(reveal);
             menu.Items.Add(reveal);
@@ -430,8 +460,8 @@ namespace FastImageViewer.Desktop
             menu.Items.Add(modes);
             AddMenu(menu, "透明背景棋盘", canvas.ToggleCheckerboard, "B");
             menu.Items.Add(new Separator());
-            AddMenu(menu, "全屏", ToggleFullscreen, "F11");
-            AddMenu(menu, "隐藏 / 显示工具栏", ToggleChrome, "T");
+            fullscreenItems.Add(AddMenu(menu, "进入全屏", ToggleFullscreen, "F11"));
+            toolbarItems.Add(AddMenu(menu, "隐藏工具栏", ToggleChrome, "T"));
             var appearance = MenuItem("主题");
             foreach (DesktopThemeMode mode in new[] { DesktopThemeMode.System, DesktopThemeMode.Light, DesktopThemeMode.Dark })
             {
@@ -499,11 +529,12 @@ namespace FastImageViewer.Desktop
             return item;
         }
 
-        private static void AddMenu(ContextMenu menu, string label, Action action, string shortcut = null)
+        private static MenuItem AddMenu(ContextMenu menu, string label, Action action, string shortcut = null)
         {
             var item = MenuItem(label, shortcut);
             item.Click += delegate { action(); };
             menu.Items.Add(item);
+            return item;
         }
 
         private Button ToolButton(string icon, string tip, Action action)
@@ -681,90 +712,136 @@ namespace FastImageViewer.Desktop
 
         public async void OpenPaths(string[] paths)
         {
-            CancelLoad(); imageCache.Preload(new string[0]);
-            int version = ++requestId;
+            int version = BeginLoad();
+            var cancellation = loadCancellation.Token;
+            var previousList = directorySnapshot;
+            var opening = Task.Run(() => ImageFileList.Open(paths, cancellation, previousList), cancellation);
+            fitOnNextImage = true;
             files = new List<string>();
             index = -1;
-            UpdateNavigation();
-            ResetDisplay();
+            pendingMoves = new List<int>();
+            // Keep the last frame until the selected file is ready. Clearing the
+            // viewport and rebuilding the toolbar here costs an extra UI frame.
+            if (clipboardImage != null) ResetDisplay();
+            else
+            {
+                loaded = null;
+                canvas.CancelWheelZoom();
+                UpdateViewStatus();
+                if (panelKind == "info") BuildPanel();
+            }
             welcome.IsVisible = false;
-            ShowMessage("正在读取图片列表…");
+            message.IsVisible = false;
+            ShowLoadingDelayed(version);
             try
             {
-                var list = await Task.Run(delegate
-                {
-                    if (paths.Length == 1 && File.Exists(paths[0]) && FastImageViewer.ImageFiles.IsSupported(paths[0]))
-                        return FastImageViewer.ImageFiles.InDirectory(paths[0]);
-                    return FastImageViewer.ImageFiles.FromPaths(paths);
-                });
+                var initial = await opening;
                 if (closed || version != requestId) return;
-                files = list;
+                directorySnapshot = initial;
+                files = initial.Files;
                 if (files.Count == 0)
                 {
+                    pendingMoves = null;
                     ResetDisplay();
+                    UpdateNavigation();
                     ShowMessage("没有找到可查看的图片。\n请打开 JPG、PNG、WebP、BMP、GIF、TIFF 或 ICO 文件。");
                     return;
                 }
-                string selected = paths.Length == 1 && File.Exists(paths[0]) ? Path.GetFullPath(paths[0]) : null;
-                int selectedIndex = selected == null ? 0 : files.FindIndex(p => ImageFiles.PathComparer.Equals(p, selected));
-                ShowIndex(Math.Max(0, selectedIndex));
+                if (!initial.NeedsSiblings)
+                {
+                    ShowIndex(ResolvePendingMoves(initial.Index), version, true);
+                    return;
+                }
+
+                // Decode the selected file and discover its neighbours independently.
+                ShowIndex(0, version, true);
+                var folder = await Task.Run(() => initial.WithSiblings(cancellation), cancellation);
+                if (closed || version != requestId) return;
+                directorySnapshot = folder;
+                files = folder.Files;
+                index = folder.Index;
+                int target = ResolvePendingMoves(index);
+                if (target != index) ShowIndex(target, BeginLoad());
+                else
+                {
+                    UpdateNavigation();
+                    if (loaded != null) imageLease.PreloadNeighbours(files, index, navigationDirection);
+                }
             }
             catch (Exception ex)
             {
-                if (!closed && version == requestId)
+                if (closed || version != requestId) return;
+                // Losing directory access must not discard a readable file.
+                pendingMoves = null;
+                UpdateNavigation();
+                if (index >= 0)
                 {
-                    ResetDisplay();
-                    ShowMessage("无法打开：" + ex.Message + "\n可以重新选择图片或文件夹。");
+                    ToolTip.SetTip(counter, "无法读取同目录图片：" + ex.Message);
+                    return;
                 }
+                ResetDisplay();
+                ShowMessage("无法打开：" + ex.Message + "\n可以重新选择图片或文件夹。");
             }
+        }
+
+        private int ResolvePendingMoves(int target)
+        {
+            foreach (int move in pendingMoves) target = ImageFileList.Move(target, move, files.Count);
+            pendingMoves = null;
+            return target;
         }
 
         public void Navigate(int direction)
         {
+            if (pendingMoves != null) { pendingMoves.Add(direction); return; }
             if (files.Count == 0) return;
-            int target = Math.Max(0, Math.Min(files.Count - 1, index + direction));
-            if (target != index) ShowIndex(target);
+            int target = ImageFileList.Move(index, direction, files.Count);
+            if (target != index) ShowIndex(target, BeginLoad());
         }
 
-        private async void ShowIndex(int target)
+        private int BeginLoad()
         {
-            if (target < 0 || target >= files.Count) return;
-            bool keepView = preserveZoom && canvas.HasImage;
+            CancelLoad();
+            loadCancellation = new CancellationTokenSource();
+            imageCache.Preload(null);
+            return ++requestId;
+        }
+
+        private async void ShowIndex(int target, int version, bool opening = false)
+        {
+            // Early navigation can replace the first decode while the previous
+            // folder is still on screen. Never inherit that folder's zoom.
+            bool keepView = !fitOnNextImage && preserveZoom && canvas.HasImage;
+            navigationDirection = target < index ? -1 : 1;
             index = target;
             if (clipboardImage != null) { clipboardImage.Dispose(); clipboardImage = null; }
-            int version = ++requestId;
             string path = files[index];
-            CancelLoad(); loadCancellation = new CancellationTokenSource();
             CancellationToken cancellation = loadCancellation.Token;
-            imageCache.Preload(new string[0]);
-            loaded = null; UpdateViewStatus();
-            if (panelKind == "info") BuildPanel();
             canvas.CancelWheelZoom();
-            userTurns = 0;
-            filename.Text = Path.GetFileName(path);
-            ToolTip.SetTip(filename, path);
-            Title = Path.GetFileName(path) + " - Fast Image Viewer";
-            metadata.Text = "正在打开…";
-            UpdateNavigation();
-            message.IsVisible = false;
-            ShowLoadingDelayed(version);
             ImageLoadCache<Picture>.Lease nextLease = null;
             try
             {
-                nextLease = await imageCache.LoadAsync(path, cancellation);
+                var loading = imageCache.LoadAsync(path, cancellation);
+                userTurns = 0;
+                if (!loading.IsCompleted && !opening)
+                {
+                    loaded = null;
+                    UpdateViewStatus();
+                    if (panelKind == "info") BuildPanel();
+                    message.IsVisible = false;
+                    ShowLoadingDelayed(version);
+                }
+                nextLease = await loading;
                 if (closed || version != requestId) return;
                 loaded = nextLease.Value;
                 ApplyOrientation(keepView);
+                fitOnNextImage = false;
                 ReleaseImageLease(); imageLease = nextLease; nextLease = null;
-                message.IsVisible = false;
+                ShowFileName(path);
                 metadata.Text = loaded.PixelWidth + " × " + loaded.PixelHeight + "   " + FormatSize(loaded.FileSize) + (loaded.IsPreview ? "   已缩小预览" : "");
                 if (Path.GetExtension(path).Equals(".gif", StringComparison.OrdinalIgnoreCase) || Path.GetExtension(path).Equals(".webp", StringComparison.OrdinalIgnoreCase)) metadata.Text += "   首帧";
-                UpdateViewStatus();
                 if (panelKind == "info") BuildPanel();
-                var neighbors = new List<string>();
-                if (index + 1 < files.Count) neighbors.Add(files[index + 1]);
-                if (index > 0) neighbors.Add(files[index - 1]);
-                imageCache.Preload(neighbors);
+                if (pendingMoves == null) imageLease.PreloadNeighbours(files, index, navigationDirection);
             }
             catch (Exception ex)
             {
@@ -773,6 +850,8 @@ namespace FastImageViewer.Desktop
                     loaded = null;
                     canvas.ClearImage();
                     ReleaseImageLease(); UpdateViewStatus();
+                    if (panelKind == "info") BuildPanel();
+                    ShowFileName(path);
                     metadata.Text = "打开失败";
                     ShowMessage("无法显示「" + Path.GetFileName(path) + "」\n" + ex.Message + "\n可用方向键继续浏览，或重新打开图片。");
                 }
@@ -780,16 +859,25 @@ namespace FastImageViewer.Desktop
             finally { if (nextLease != null) nextLease.Dispose(); }
         }
 
+        // Publish the filename with the corresponding pixels. Rapid navigation
+        // then avoids a separate layout pass for each intermediate loading state.
+        private void ShowFileName(string path)
+        {
+            filename.Text = Path.GetFileName(path);
+            ToolTip.SetTip(filename, path);
+            Title = filename.Text + " - Fast Image Viewer";
+            UpdateNavigation();
+            message.IsVisible = false;
+        }
+
         private void ApplyOrientation(bool preserveView = false)
         {
             if (loaded == null && clipboardImage == null) return;
             var pixels = loaded == null ? clipboardImage : loaded.Pixels;
             int turns = loaded == null ? 0 : loaded.ExifQuarterTurns;
-            var bitmap = AvaloniaImages.FromOriented(pixels, turns, loaded != null && loaded.ExifFlipHorizontal, userTurns);
-            bool swapped = ((turns + userTurns) % 2) != 0;
             int width = loaded == null ? clipboardWidth : loaded.PixelWidth;
             int height = loaded == null ? clipboardHeight : loaded.PixelHeight;
-            canvas.SetImage(bitmap, swapped ? height : width, swapped ? width : height, preserveView);
+            canvas.SetPixels(pixels, width, height, turns, loaded != null && loaded.ExifFlipHorizontal, userTurns, preserveView);
         }
 
         private void Rotate(int turns)
@@ -803,7 +891,7 @@ namespace FastImageViewer.Desktop
         {
             previous.IsEnabled = index > 0;
             next.IsEnabled = index >= 0 && index < files.Count - 1;
-            counter.Text = files.Count == 0 ? "" : (index + 1) + " / " + files.Count;
+            counter.Text = pendingMoves != null ? "…" : files.Count == 0 ? "" : (index + 1) + " / " + files.Count;
         }
 
         private void ResetDisplay()
@@ -852,7 +940,7 @@ namespace FastImageViewer.Desktop
 
         private void UpdateZoomText(bool force)
         {
-            if (!force && zoomInput.IsFocused && zoomTextDirty) return;
+            if (!force && zoomInput.IsKeyboardFocusWithin && zoomTextDirty) return;
             syncingZoomText = true;
             zoomInput.Text = canvas.HasImage
                 ? (canvas.View.Scale * canvas.DpiScale * 100).ToString("0.##", CultureInfo.InvariantCulture) + "%"
@@ -880,8 +968,14 @@ namespace FastImageViewer.Desktop
         private async void ShowLoadingDelayed(int version)
         {
             await Task.Delay(150);
-            if (closed || requestId != version || loaded != null || metadata.Text != "正在打开…") return;
-            ShowMessage("正在打开图片…");
+            if (closed || requestId != version || loaded != null || message.IsVisible) return;
+            if (index < 0) ShowMessage("正在读取图片列表…");
+            else
+            {
+                ShowFileName(files[index]);
+                metadata.Text = "正在打开…";
+                ShowMessage("正在打开图片…");
+            }
         }
 
         private void ShowMessage(string text)
@@ -931,13 +1025,15 @@ namespace FastImageViewer.Desktop
                 HelpRow("Ctrl+方向键", "平移图片");
                 HelpRow("Home / End", "第一张 / 最后一张");
                 HelpRow("R / Shift+R", "顺时针 / 逆时针旋转");
-                HelpRow("F11 / Esc", "进入 / 退出全屏");
+                HelpRow(OperatingSystem.IsMacOS() ? "F11 / ⌃⌘F" : "F11", "切换全屏");
+                HelpRow("Esc", "取消缩放输入、关闭侧栏或退出全屏");
                 HelpRow("T", "隐藏 / 显示工具栏");
                 HelpRow("P", "平滑 / 像素模式，底栏显示当前模式");
                 HelpRow("B", "透明棋盘");
                 HelpRow("D", "切换浅色 / 深色主题；更多菜单可选择跟随系统");
                 HelpRow(OpenShortcut, "打开图片");
                 HelpRow(CopyShortcut + " / " + PasteShortcut, "复制图片 / 粘贴图片或文件");
+                HelpRow("Ctrl+Enter", OperatingSystem.IsMacOS() ? "在访达中显示" : "打开图片所在的文件夹");
                 HelpRow("K", "保持缩放与位置切图");
                 HelpRow(RuntimeInformation.IsOSPlatform(OSPlatform.OSX) ? "⌘⇧O" : "Ctrl+Shift+O", "打开文件夹");
                 HelpRow("I / F1", "图片信息 / 操作指南");
@@ -989,11 +1085,15 @@ namespace FastImageViewer.Desktop
                 int exifTurns = loaded == null ? 0 : loaded.ExifQuarterTurns;
                 bool flip = loaded != null && loaded.ExifFlipHorizontal;
                 int rotation = userTurns;
-                SKBitmap snapshot = ImageOrientation.Apply(pixels, 0, false, 0);
-                byte[] png = await Task.Run(delegate
+                // SetPixels makes the source immutable. A full subset holds a
+                // native reference through a navigation or close without a UI copy.
+                byte[] png;
+                using (var snapshot = new SKBitmap())
                 {
-                    using (snapshot) return DesktopWorkflow.EncodeDisplayed(snapshot, exifTurns, flip, rotation);
-                });
+                    if (!pixels.ExtractSubset(snapshot, pixels.Info.Rect))
+                        throw new InvalidDataException("无法读取图片像素。");
+                    png = await Task.Run(() => DesktopWorkflow.EncodeDisplayed(snapshot, exifTurns, flip, rotation));
+                }
                 await clipboardWriteGate.WaitAsync();
                 try
                 {
@@ -1017,7 +1117,12 @@ namespace FastImageViewer.Desktop
                 if (closed || requestId != version || operation != clipboardOperationId) return;
                 if (data.Paths != null && data.Paths.Length > 0) { OpenPaths(data.Paths); return; }
                 if (data.Png == null) { ShowMessage("剪贴板中没有图片或图片文件。"); return; }
-                var decoded = DesktopWorkflow.DecodeClipboardPicture(data.Png, data.Width, data.Height);
+                var decoded = await Task.Run(() => DesktopWorkflow.DecodeClipboardPicture(data.Png, data.Width, data.Height));
+                if (closed || requestId != version || operation != clipboardOperationId)
+                {
+                    decoded.Pixels.Dispose();
+                    return;
+                }
                 SetClipboardPicture(decoded);
             }
             catch (Exception ex) { if (!closed && requestId == version && operation == clipboardOperationId) ShowMessage("无法粘贴图片：" + ex.Message); }
@@ -1031,11 +1136,12 @@ namespace FastImageViewer.Desktop
         private void SetClipboardPicture(DecodedClipboardPicture picture)
         {
             requestId++;
-            CancelLoad(); imageCache.Preload(new string[0]);
+            CancelLoad(); imageCache.Preload(null);
             ResetDisplay();
             clipboardImage = picture.Pixels;
             clipboardWidth = picture.Width; clipboardHeight = picture.Height; clipboardIsPreview = picture.IsPreview;
             userTurns = 0;
+            directorySnapshot = null;
             files = new List<string>();
             index = -1;
             UpdateNavigation();
@@ -1062,6 +1168,7 @@ namespace FastImageViewer.Desktop
 
         private void CancelLoad()
         {
+            pendingMoves = null;
             if (loadCancellation == null) return;
             loadCancellation.Cancel(); loadCancellation.Dispose(); loadCancellation = null;
         }
@@ -1112,19 +1219,36 @@ namespace FastImageViewer.Desktop
 
         private void ToggleFullscreen()
         {
+            canvas.Focus();
+            if (MacNativeAppearance.DeferFullscreenCommand(this, exitOnly: false)) return;
             WindowState = WindowState == WindowState.FullScreen
                 ? fullscreenReturnState
                 : WindowState.FullScreen;
-            ApplyChrome();
-            canvas.Focus();
         }
 
         protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
         {
             base.OnPropertyChanged(change);
-            if (change.Property == WindowStateProperty && change.GetNewValue<WindowState>() == WindowState.FullScreen)
-                fullscreenReturnState = change.GetOldValue<WindowState>() == WindowState.Maximized
-                    ? WindowState.Maximized : WindowState.Normal;
+            if (change.Property != WindowStateProperty || toolbar == null) return;
+            var previous = change.GetOldValue<WindowState>();
+            bool fullscreen = change.GetNewValue<WindowState>() == WindowState.FullScreen;
+            if (fullscreen == (previous == WindowState.FullScreen)) return;
+
+            // WindowState also reports transitions initiated by the native
+            // green button. The setting used in a presentation is temporary.
+            if (fullscreen)
+            {
+                fullscreenReturnState = previous == WindowState.Maximized ? WindowState.Maximized : WindowState.Normal;
+                normalChromeHidden = chromeHidden;
+                chromeHidden = false;
+            }
+            else chromeHidden = normalChromeHidden;
+
+            fullscreenButton.Content = new ToolIcon(fullscreen ? "exitFullscreen" : "fullscreen");
+            string action = fullscreen ? "退出全屏" : "进入全屏";
+            ToolTip.SetTip(fullscreenButton, action + "  F11");
+            foreach (var item in fullscreenItems) item.Header = action;
+            ApplyChrome();
         }
 
         private void ToggleChrome()
@@ -1136,10 +1260,17 @@ namespace FastImageViewer.Desktop
         private void ApplyChrome()
         {
             bool hide = chromeHidden;
+            if (hide && (toolbar.IsKeyboardFocusWithin || statusBar.IsKeyboardFocusWithin)) canvas.Focus();
             toolbar.IsVisible = !hide;
-            if (toolbarHost != null) toolbarHost.IsVisible = !hide;
+            toolbarHost.IsVisible = !hide;
             statusBar.IsVisible = !hide;
-            if (statusHost != null) statusHost.IsVisible = !hide;
+            statusHost.IsVisible = !hide;
+            foreach (var item in toolbarItems) item.Header = hide ? "显示工具栏" : "隐藏工具栏";
+            if (nativeTitleStrip != null)
+            {
+                nativeTitleStrip.IsVisible = hide && WindowState != WindowState.FullScreen;
+                MacNativeAppearance.SetToolbarVisible(this, !hide);
+            }
         }
 
         private void OnPreviewKey(object sender, KeyEventArgs e)
@@ -1157,32 +1288,36 @@ namespace FastImageViewer.Desktop
             { Close(); e.Handled = true; return; }
             if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX) && command && key == Key.Q)
             { QuitApplication(); e.Handled = true; return; }
+            if (focused is MenuItem) return;
+            if (key == Key.F11 || (OperatingSystem.IsMacOS() && ctrl && command && key == Key.F))
+            { ToggleFullscreen(); e.Handled = true; return; }
             if (focused is TextBox)
             {
                 if (key == Key.Enter) { TryApplyZoom(); canvas.Focus(); e.Handled = true; }
                 else if (key == Key.Escape) { UpdateZoomText(true); canvas.Focus(); e.Handled = true; }
                 return;
             }
-            if (focused is MenuItem) return;
             if (commandOrCtrl && key == Key.C) { _ = CopyImage(); }
             else if (commandOrCtrl && key == Key.V) { _ = PasteImage(); }
             else if (commandOrCtrl && key == Key.O) { if (shift) OpenFolder(); else OpenFile(); }
+            else if (ctrl && key == Key.Enter) RevealFile();
             else if (key == Key.Escape)
             {
-                if (panel.IsVisible) { panel.IsVisible = false; panelKind = null; }
+                if (panel.IsVisible) { panel.IsVisible = false; panelKind = null; canvas.Focus(); }
+                else if (MacNativeAppearance.DeferFullscreenCommand(this, exitOnly: true))
+                { e.Handled = true; return; }
                 else if (WindowState == WindowState.FullScreen) ToggleFullscreen();
                 else if (chromeHidden) { chromeHidden = false; ApplyChrome(); }
                 else return;
             }
-            else if (key == Key.F11) ToggleFullscreen();
             else if (key == Key.F1) TogglePanel("help");
             else if (ctrl && (key == Key.Left || key == Key.Right || key == Key.Up || key == Key.Down))
                 canvas.Pan(key == Key.Left ? 60 : key == Key.Right ? -60 : 0, key == Key.Up ? 60 : key == Key.Down ? -60 : 0);
             else if (ctrl || command) return;
             else if (key == Key.Left || key == Key.PageUp) Navigate(-1);
             else if (key == Key.Right || key == Key.PageDown || (key == Key.Space && canvas.IsFocused)) Navigate(shift ? -1 : 1);
-            else if (key == Key.Home) ShowIndex(0);
-            else if (key == Key.End) ShowIndex(files.Count - 1);
+            else if (key == Key.Home) Navigate(Int32.MinValue);
+            else if (key == Key.End) Navigate(Int32.MaxValue);
             else if (key == Key.Add || key == Key.OemPlus) canvas.Zoom(1.18);
             else if (key == Key.Subtract || key == Key.OemMinus) canvas.Zoom(1 / 1.18);
             else if (key == Key.F) canvas.Fit();

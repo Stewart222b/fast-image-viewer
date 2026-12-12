@@ -171,6 +171,50 @@ internal static class ImageLoadCacheTests
                     Await(cache.LoadAsync(p)).Dispose(); Check(count == 2, "Failure cached");
                 }
             });
+            Test("A cache hit refreshes the oldest idle image before trimming", delegate
+            {
+                string a = FilePath("lru-a"), b = FilePath("lru-b"), c = FilePath("lru-c");
+                using (var cache = new ImageLoadCache<Image>(s => new Image { Path = s }, i => 10, i => i.Disposals++, budgetBytes: 20))
+                {
+                    Image first, second;
+                    using (var lease = Await(cache.LoadAsync(a))) first = lease.Value;
+                    using (var lease = Await(cache.LoadAsync(b))) second = lease.Value;
+                    using (var lease = Await(cache.LoadAsync(a))) Check(lease.Value == first, "expected a cache hit");
+                    // Releasing the lease also waits for the worker's trim pass.
+                    // The task can wake a blocking waiter just before that pass.
+                    using (Await(cache.LoadAsync(c))) { }
+                    Check(first.Disposals == 0 && second.Disposals == 1, "wrong idle image evicted");
+                    using (var lease = Await(cache.LoadAsync(c)))
+                    {
+                        cache.Clear();
+                        Check(first.Disposals == 1 && second.Disposals == 1 && lease.Value.Disposals == 0,
+                            "clear must retire idle entries only once");
+                    }
+                }
+            });
+            Test("Neighbour preload prioritizes travel direction within the budget", delegate
+            {
+                string[] paths = { FilePath("back"), FilePath("current"), FilePath("forward") };
+                foreach (int direction in new[] { -1, 1 })
+                {
+                    string expected = paths[1 + direction];
+                    var started = new ManualResetEventSlim();
+                    int count = 0;
+                    using (var cache = new ImageLoadCache<Image>(s =>
+                    {
+                        Interlocked.Increment(ref count);
+                        if (s == expected) started.Set();
+                        return new Image { Path = s };
+                    }, i => 10, i => i.Disposals++, budgetBytes: 20))
+                    using (var current = Await(cache.LoadAsync(paths[1])))
+                    {
+                        current.PreloadNeighbours(paths, 1, direction);
+                        Check(started.Wait(5000), "preferred neighbour did not start");
+                        using (var neighbour = Await(cache.LoadAsync(expected)))
+                            Check(count == 2 && neighbour.Value.Path == expected, "wrong or repeated neighbour decode");
+                    }
+                }
+            });
             Test("Clear preserves pending foreground completion without retaining its image", delegate
             {
                 string p = FilePath("clear"); var entered = new ManualResetEventSlim(); var finish = new ManualResetEventSlim();

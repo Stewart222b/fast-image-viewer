@@ -17,7 +17,14 @@ namespace FastImageViewer
         public Brush Background { get { return (Brush)GetValue(BackgroundProperty); } set { SetValue(BackgroundProperty, value); } }
         public Brush CheckerBrush { get { return (Brush)GetValue(CheckerBrushProperty); } set { SetValue(CheckerBrushProperty, value); } }
         public readonly Viewport View = new Viewport();
-        public BitmapSource Bitmap { get; private set; }
+        private BitmapSource source;
+        private Matrix orientation = Matrix.Identity;
+        private bool swapped;
+        public bool HasImage { get { return source != null; } }
+        // Keep the public oriented-bitmap view for callers that need pixels.
+        // Rendering only needs the decoded source and its drawing transform.
+        internal Lazy<BitmapSource> DisplayPixels { get; private set; }
+        public BitmapSource Bitmap { get { return HasImage ? DisplayPixels.Value : null; } }
         public event Action ViewChanged;
         public event Action<int> Navigate;
         public event Action ToggleActualSize;
@@ -55,7 +62,12 @@ namespace FastImageViewer
             checker.Freeze();
             SizeChanged += delegate { CancelWheelZoom(); View.DeviceScale = DpiScale; View.Resize(ActualWidth, ActualHeight); Changed(); };
             Unloaded += delegate { CancelWheelZoom(); wheelNavigation.Reset(); };
-            LostMouseCapture += delegate { IsDragging = false; Cursor = Bitmap == null ? Cursors.Arrow : Cursors.Hand; };
+            LostMouseCapture += delegate
+            {
+                if (IsDragging) InvalidateVisual();
+                IsDragging = false;
+                Cursor = HasImage ? Cursors.Hand : Cursors.Arrow;
+            };
         }
 
         public double DpiScale
@@ -69,10 +81,29 @@ namespace FastImageViewer
 
         public void SetImage(BitmapSource bitmap, int width, int height, bool preserveView = false)
         {
+            SetImage(bitmap, width, height, preserveView, 0, false);
+        }
+
+        internal void SetImage(BitmapSource bitmap, int width, int height, bool preserveView, int turns, bool flip)
+        {
             CancelWheelZoom();
-            Bitmap = bitmap;
+            source = bitmap;
+            swapped = (turns & 1) != 0;
+            var matrix = Matrix.Identity;
+            matrix.Rotate(turns * 90);
+            if (flip) matrix.Scale(-1, 1);
+            orientation = matrix;
+            // Capture the frozen source and matrix by value. A clipboard worker
+            // can finish this snapshot even after navigation replaces the view.
+            DisplayPixels = new Lazy<BitmapSource>(delegate
+            {
+                if (matrix.IsIdentity) return bitmap;
+                var transformed = new TransformedBitmap(bitmap, new MatrixTransform(matrix));
+                transformed.Freeze();
+                return transformed;
+            });
             View.DeviceScale = DpiScale;
-            View.SetImage(width, height, preserveView);
+            View.SetImage(swapped ? height : width, swapped ? width : height, preserveView);
             Cursor = Cursors.Hand;
             Changed();
         }
@@ -81,7 +112,8 @@ namespace FastImageViewer
         {
             CancelWheelZoom();
             wheelNavigation.Reset();
-            Bitmap = null;
+            source = null;
+            DisplayPixels = null;
             if (IsMouseCaptured) ReleaseMouseCapture();
             Cursor = Cursors.Arrow;
             Changed();
@@ -96,32 +128,48 @@ namespace FastImageViewer
             View.ZoomAt(1 / DpiScale, ActualWidth / 2, ActualHeight / 2);
             Changed();
         }
-        public void Zoom(double factor) { CancelWheelZoom(); if (Bitmap == null) return; View.ZoomAt(factor, ActualWidth / 2, ActualHeight / 2); Changed(); }
-        public void Pan(double x, double y) { CancelWheelZoom(); if (Bitmap == null) return; View.Pan(x, y); Changed(); }
+        public void Zoom(double factor) { CancelWheelZoom(); if (!HasImage) return; View.ZoomAt(factor, ActualWidth / 2, ActualHeight / 2); Changed(); }
+        public void Pan(double x, double y) { CancelWheelZoom(); if (!HasImage) return; View.Pan(x, y); Changed(); }
         public void ToggleCheckerboard() { checkerboard = !checkerboard; InvalidateVisual(); }
         public void Changed() { InvalidateVisual(); if (ViewChanged != null) ViewChanged(); }
 
         protected override void OnRender(DrawingContext dc)
         {
             dc.DrawRectangle(Background, null, new Rect(RenderSize));
-            if (Bitmap == null) return;
+            if (!HasImage) return;
             var rect = new Rect(View.OffsetX, View.OffsetY, View.ImageWidth * View.Scale, View.ImageHeight * View.Scale);
+            if (!rect.IntersectsWith(new Rect(RenderSize))) return;
             if (checkerboard) dc.DrawRectangle(CheckerBrush ?? checker, null, rect);
-            RenderOptions.SetBitmapScalingMode(this, PixelMode ? BitmapScalingMode.NearestNeighbor : (IsZoomAnimating ? BitmapScalingMode.LowQuality : BitmapScalingMode.HighQuality));
-            dc.DrawImage(Bitmap, rect);
+            var mode = PixelMode ? BitmapScalingMode.NearestNeighbor :
+                (IsZoomAnimating || IsDragging ? BitmapScalingMode.LowQuality : BitmapScalingMode.HighQuality);
+            if (RenderOptions.GetBitmapScalingMode(this) != mode) RenderOptions.SetBitmapScalingMode(this, mode);
+            if (orientation.IsIdentity)
+            {
+                dc.DrawImage(source, rect);
+                return;
+            }
+            var matrix = orientation;
+            matrix.Translate(rect.X + rect.Width / 2, rect.Y + rect.Height / 2);
+            var transform = new MatrixTransform(matrix);
+            transform.Freeze();
+            double width = swapped ? rect.Height : rect.Width;
+            double height = swapped ? rect.Width : rect.Height;
+            dc.PushTransform(transform);
+            dc.DrawImage(source, new Rect(-width / 2, -height / 2, width, height));
+            dc.Pop();
         }
 
         protected override void OnMouseWheel(MouseWheelEventArgs e)
         {
             base.OnMouseWheel(e);
-            if (Bitmap == null) return;
+            if (!HasImage) return;
             ProcessWheel(e.Delta, e.GetPosition(this), (Keyboard.Modifiers & ModifierKeys.Shift) != 0);
             e.Handled = true;
         }
 
         public void ProcessWheel(int delta, Point anchor, bool navigate)
         {
-            if (Bitmap == null || delta == 0) return;
+            if (!HasImage || delta == 0) return;
             if (navigate)
             {
                 CancelWheelZoom();
@@ -171,7 +219,7 @@ namespace FastImageViewer
                 if (Navigate != null) Navigate(e.ChangedButton == MouseButton.XButton1 ? -1 : 1);
                 e.Handled = true;
             }
-            if (Bitmap == null || e.ChangedButton != MouseButton.Left) return;
+            if (!HasImage || e.ChangedButton != MouseButton.Left) return;
             if (e.ClickCount == 2)
             {
                 if (ToggleActualSize != null) ToggleActualSize();
