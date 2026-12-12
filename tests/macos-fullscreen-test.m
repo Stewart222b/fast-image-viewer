@@ -1,7 +1,7 @@
 #import <AppKit/AppKit.h>
 
 extern int FIVSetToolbarVisible(void *window, int visible);
-extern int FIVDeferFullscreenCommand(void *window, int exitOnly);
+extern int FIVDeferFullscreenCommand(void *window, int command);
 
 // Exercise real AppKit controls without switching Spaces on the test runner.
 @interface FIVTestWindow : NSWindow
@@ -97,6 +97,21 @@ void FIVTestFullscreen(void)
     Check(FIVDeferFullscreenCommand(handle, 0) && FIVDeferFullscreenCommand(handle, 0), @"lost F11 during exit");
     Notify(window, NSWindowDidExitFullScreenNotification);
     Check(window.toggles == toggles + 1, @"two toggles should cancel");
+    // Command 2 is the resident controller's close request (including Cmd+W).
+    Check(!FIVDeferFullscreenCommand(handle, 2), @"normal close must hide immediately");
+    Enter(window);
+    Check(FIVDeferFullscreenCommand(handle, 2), @"fullscreen close did not start an exit");
+    Check(window.toggles == toggles + 2 && window.closes == 1, @"closed while still fullscreen");
+    Leave(window);
+    Check(window.closes == 2, @"did not resume close after leaving fullscreen");
+    Notify(window, NSWindowWillEnterFullScreenNotification);
+    Check(FIVDeferFullscreenCommand(handle, 2), @"Cmd+W was lost during entry");
+    Notify(window, NSWindowDidEnterFullScreenNotification);
+    Check(window.toggles == toggles + 3 && window.closes == 2, @"entry must finish before exiting");
+    Notify(window, NSWindowWillExitFullScreenNotification);
+    Check(FIVDeferFullscreenCommand(handle, 2), @"repeated close bypassed the pending exit");
+    Notify(window, NSWindowDidExitFullScreenNotification);
+    Check(window.closes == 3, @"expected a single close after exit");
     [window close];
     puts("PASS: fullscreen traffic lights, toolbar visibility, resize and rapid transitions.");
 }

@@ -6,6 +6,9 @@ using Avalonia.Platform;
 
 namespace FastImageViewer.Desktop;
 
+// Must match the AppKit bridge's FIVDeferFullscreenCommand values.
+internal enum FullscreenCommand { Toggle = 0, Exit = 1, Close = 2 }
+
 /// <summary>Optional macOS AppKit appearance features. All entry points safely
 /// become no-ops when the native bridge is unavailable.</summary>
 public static class MacNativeAppearance
@@ -46,10 +49,10 @@ public static class MacNativeAppearance
 
     // AppKit cannot reverse the animation mid-flight. Its completion
     // notification will perform the final requested action instead.
-    internal static bool DeferFullscreenCommand(Window window, bool exitOnly)
+    internal static bool DeferFullscreenCommand(Window window, FullscreenCommand command)
     {
         if (!TryGetWindow(window, out var handle) || !TryLoad() || _deferFullscreen == null) return false;
-        try { return _deferFullscreen(handle, exitOnly ? 1 : 0) != 0; }
+        try { return _deferFullscreen(handle, (int)command) != 0; }
         catch { return false; }
     }
 

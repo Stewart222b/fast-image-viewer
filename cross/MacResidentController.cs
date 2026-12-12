@@ -78,6 +78,10 @@ namespace FastImageViewer.Desktop
         {
             if (!ShouldHideWindow(enabled, quitting, e.CloseReason)) return;
             e.Cancel = true;
+            // Cmd+W and the system title bar can close directly in a fullscreen
+            // Space. Let AppKit leave it before hiding the resident window.
+            if (MacNativeAppearance.DeferFullscreenCommand(window, FullscreenCommand.Close)) return;
+            if (window.WindowState == WindowState.FullScreen) window.WindowState = WindowState.Normal;
             window.Hide();
         }
 

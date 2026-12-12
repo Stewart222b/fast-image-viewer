@@ -8,6 +8,7 @@ static char FIVFullscreenKey;
 typedef NS_ENUM(NSInteger, FIVAction) {
     FIVNone, FIVReverse, FIVMinimize, FIVClose
 };
+enum { FIVCommandToggle = 0, FIVCommandExit = 1, FIVCommandClose = 2 };
 
 @interface FIVFullscreen : NSObject
 @property (weak) NSWindow *window;
@@ -67,13 +68,25 @@ typedef NS_ENUM(NSInteger, FIVAction) {
     [content addSubview:_controls positioned:NSWindowAbove relativeTo:nil];
 }
 
+- (BOOL)deferClose
+{
+    if (!_transitioning && !_fullscreen) return NO;
+    if (_pending != FIVClose) {
+        _pending = FIVClose;
+        if (!_transitioning) [self.window toggleFullScreen:nil];
+    }
+    return YES;
+}
+
 - (void)pressed:(NSButton *)sender
 {
     if (_transitioning || !_fullscreen) return;
-    // Miniaturizing a fullscreen Space has no effect. Close from normal mode
-    // too, so the keep-running preference can hide and reopen a normal window.
+    if (sender.tag == NSWindowCloseButton) {
+        [self deferClose];
+        return;
+    }
+    // Miniaturizing a fullscreen Space has no effect. Exit first.
     if (sender.tag == NSWindowMiniaturizeButton) _pending = FIVMinimize;
-    if (sender.tag == NSWindowCloseButton) _pending = FIVClose;
     [self.window toggleFullScreen:nil];
 }
 
@@ -96,10 +109,15 @@ typedef NS_ENUM(NSInteger, FIVAction) {
     // Wait until AppKit and Avalonia have both processed the notification.
     dispatch_async(dispatch_get_main_queue(), ^{
         NSWindow *window = self.window;
+        // A close requested during entry needs one more transition. Resume it
+        // through the normal window delegate only after the exit completes.
+        if (action == FIVClose) {
+            if (![self deferClose]) [window performClose:nil];
+            return;
+        }
         if (!window || self.transitioning) return;
         if (action == FIVReverse) [window toggleFullScreen:nil];
         else if (action == FIVMinimize) [window performMiniaturize:nil];
-        else if (action == FIVClose) [window performClose:nil];
     });
 }
 @end
@@ -118,15 +136,16 @@ __attribute__((visibility("default"))) int FIVSetToolbarVisible(void *handle, in
     return 1;
 }
 
-__attribute__((visibility("default"))) int FIVDeferFullscreenCommand(void *handle, int exitOnly)
+__attribute__((visibility("default"))) int FIVDeferFullscreenCommand(void *handle, int command)
 {
     if (!handle) return 0;
     FIVFullscreen *state = objc_getAssociatedObject((__bridge id)handle, &FIVFullscreenKey);
+    if (command == FIVCommandClose) return [state deferClose];
     if (!state.transitioning) return 0;
     // F11 toggles the requested state. Escape always means exit, even when
     // held down or pressed before the native green-button animation completes.
     if (state.pending == FIVNone || state.pending == FIVReverse) {
-        BOOL reverse = exitOnly ? state.fullscreen : state.pending == FIVNone;
+        BOOL reverse = command == FIVCommandExit ? state.fullscreen : state.pending == FIVNone;
         state.pending = reverse ? FIVReverse : FIVNone;
     }
     return 1;

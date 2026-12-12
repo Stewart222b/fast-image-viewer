@@ -1220,7 +1220,7 @@ namespace FastImageViewer.Desktop
         private void ToggleFullscreen()
         {
             canvas.Focus();
-            if (MacNativeAppearance.DeferFullscreenCommand(this, exitOnly: false)) return;
+            if (MacNativeAppearance.DeferFullscreenCommand(this, FullscreenCommand.Toggle)) return;
             WindowState = WindowState == WindowState.FullScreen
                 ? fullscreenReturnState
                 : WindowState.FullScreen;
@@ -1304,7 +1304,7 @@ namespace FastImageViewer.Desktop
             else if (key == Key.Escape)
             {
                 if (panel.IsVisible) { panel.IsVisible = false; panelKind = null; canvas.Focus(); }
-                else if (MacNativeAppearance.DeferFullscreenCommand(this, exitOnly: true))
+                else if (MacNativeAppearance.DeferFullscreenCommand(this, FullscreenCommand.Exit))
                 { e.Handled = true; return; }
                 else if (WindowState == WindowState.FullScreen) ToggleFullscreen();
                 else if (chromeHidden) { chromeHidden = false; ApplyChrome(); }

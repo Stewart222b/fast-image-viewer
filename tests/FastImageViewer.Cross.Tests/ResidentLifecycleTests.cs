@@ -85,6 +85,13 @@ namespace FastImageViewer.CrossTests
                 Check(window.IsVisible, "same window can be shown again");
                 Check(ReferenceEquals(cache, Field(window, "imageCache")), "restore reuses the existing cache");
                 Check((int)Field(window, "requestId") == request, "restore does not replay startup paths");
+                window.WindowState = WindowState.FullScreen;
+                window.Close();
+                Check(!window.IsVisible, "closing fullscreen hides the resident window");
+                controller.ShowWindow();
+                Check(window.IsVisible && window.WindowState == WindowState.Normal,
+                    "resident close reopens in normal mode just like the red button");
+                Check(ReferenceEquals(cache, Field(window, "imageCache")), "fullscreen close keeps image cache warm");
             }
             window.Close();
         }
