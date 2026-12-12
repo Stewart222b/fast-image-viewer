@@ -61,11 +61,15 @@ void FIVTestFullscreen(void)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
         backing:NSBackingStoreBuffered defer:NO];
     window.releasedWhenClosed = NO;
+    NSToolbar *spacer = [[NSToolbar alloc] initWithIdentifier:@"FastImageViewer.NativeChrome"];
+    window.toolbar = spacer;
+    spacer.visible = YES;
     void *handle = (__bridge void *)window;
     Check(!FIVSetToolbarVisible(NULL, 1) && !FIVDeferFullscreenCommand(NULL, 0), @"null handles");
     Check(FIVSetToolbarVisible(handle, 1) && !Controls(window), @"normal mode must have just the system buttons");
     Check(!FIVDeferFullscreenCommand(handle, 0), @"stable window should handle F11 directly");
     Enter(window);
+    Check(!spacer.visible, @"normal toolbar covers the fullscreen buttons");
     Check(Controls(window).subviews.count == 3, @"no traffic lights in fullscreen");
     [window setContentSize:NSMakeSize(1100, 760)];
     for (NSButton *button in Controls(window).subviews) {
@@ -79,6 +83,7 @@ void FIVTestFullscreen(void)
     Click(window, 2);
     Check(window.toggles == 1, @"green button failed to exit");
     Leave(window);
+    Check(window.toolbar == spacer && spacer.visible, @"normal titlebar spacer was not restored");
     Enter(window);
     Click(window, 1);
     Check(window.toggles == 2 && !window.minimizes, @"yellow must leave fullscreen first");
@@ -112,6 +117,17 @@ void FIVTestFullscreen(void)
     Check(FIVDeferFullscreenCommand(handle, 2), @"repeated close bypassed the pending exit");
     Notify(window, NSWindowDidExitFullScreenNotification);
     Check(window.closes == 3, @"expected a single close after exit");
+    spacer.visible = NO;
+    Enter(window);
+    Leave(window);
+    Check(!spacer.visible, @"a previously hidden toolbar was made visible");
+    spacer.visible = YES;
+    NSToolbar *custom = [[NSToolbar alloc] initWithIdentifier:@"custom"];
+    window.toolbar = custom;
+    custom.visible = YES;
+    Enter(window);
+    Check(custom.visible, @"changed a host-provided toolbar");
+    Leave(window);
     [window close];
     puts("PASS: fullscreen traffic lights, toolbar visibility, resize and rapid transitions.");
 }

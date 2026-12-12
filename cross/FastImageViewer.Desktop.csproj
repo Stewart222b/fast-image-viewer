@@ -6,7 +6,7 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <RootNamespace>FastImageViewer.Desktop</RootNamespace>
     <AssemblyName>FastImageViewer</AssemblyName>
-    <Version>0.5.0</Version>
+    <Version>0.5.1</Version>
     <AssemblyTitle>Fast Image Viewer</AssemblyTitle>
     <Description>Linux and macOS build of Fast Image Viewer.</Description>
     <ApplicationIcon Condition="'$(OS)' == 'Windows_NT'">..\src\AppIcon.ico</ApplicationIcon>

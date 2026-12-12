@@ -13,6 +13,7 @@ enum { FIVCommandToggle = 0, FIVCommandExit = 1, FIVCommandClose = 2 };
 @interface FIVFullscreen : NSObject
 @property (weak) NSWindow *window;
 @property (strong) NSView *controls;
+@property (weak) NSToolbar *hiddenSpacer;
 @property BOOL visible;
 @property BOOL fullscreen;
 @property BOOL transitioning;
@@ -94,12 +95,24 @@ enum { FIVCommandToggle = 0, FIVCommandExit = 1, FIVCommandClose = 2 };
 {
     _transitioning = YES;
     _fullscreen = [note.name isEqualToString:NSWindowWillEnterFullScreenNotification];
+    // AppKit floats the otherwise empty unified toolbar over our first 40 pt.
+    // Hide only our normal-window spacer before AppKit builds that overlay.
+    NSToolbar *toolbar = self.window.toolbar;
+    if (_fullscreen && toolbar.visible &&
+        [toolbar.identifier isEqualToString:@"FastImageViewer.NativeChrome"]) {
+        _hiddenSpacer = toolbar;
+        toolbar.visible = NO;
+    }
     [self updateControls];
 }
 
 - (void)finish:(NSNotification *)note
 {
     _fullscreen = [note.name isEqualToString:NSWindowDidEnterFullScreenNotification];
+    if (!_fullscreen && _hiddenSpacer) {
+        if (self.window.toolbar == _hiddenSpacer) _hiddenSpacer.visible = YES;
+        _hiddenSpacer = nil;
+    }
     _transitioning = NO;
     [self updateControls];
     FIVAction action = _pending;

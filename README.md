@@ -4,7 +4,7 @@
 
 Fast Image Viewer 是一个轻量图片查看器，支持连续滚轮缩放、拖动和快捷键操作。
 
-[下载 v0.5.0](https://github.com/Stewart222b/fast-image-viewer/releases/tag/v0.5.0) · [查看更新说明](docs/releases/v0.5.0.md) · [性能实测](docs/performance.md)
+[下载 v0.5.1](https://github.com/Stewart222b/fast-image-viewer/releases/tag/v0.5.1) · [查看更新说明](docs/releases/v0.5.1.md) · [性能实测](docs/performance.md)
 
 Windows 版使用 C#、WPF 和系统图片解码器，无需浏览器运行环境。Linux 和 macOS 版共用 `core/` 里的视口、滚轮和文件列表，界面是 Avalonia，图片解码使用 Skia。Windows 的构建产物仍然是单个 `FastImageViewer.exe`，不额外带 DLL。
 
@@ -132,7 +132,7 @@ bash ./build-unix.sh osx-x64 osx-arm64
 bash ./run-unix.sh
 ```
 
-`build-unix.sh` 生成自包含目录 `artifacts/publish/<rid>/`，并打包为 `artifacts/FastImageViewer-0.5.0-<rid>.tar.gz`。支持的 rid 是 `linux-x64`、`linux-arm64`、`osx-x64`、`osx-arm64`。macOS 包未签名。
+`build-unix.sh` 生成自包含目录 `artifacts/publish/<rid>/`，并打包为 `artifacts/FastImageViewer-0.5.1-<rid>.tar.gz`。支持的 rid 是 `linux-x64`、`linux-arm64`、`osx-x64`、`osx-arm64`。macOS 包未签名。
 
 ### macOS 应用包
 
@@ -181,7 +181,7 @@ sh ./tests/macos-native-test.sh
 在有桌面会话的 Mac 上，还可以检查本机构建的 ZIP。以下示例适用于 Apple Silicon。测试会校验签名和图标，经过符号链接启动独立副本并打开测试图片。确认新进程退出后才会清理临时目录。
 
 ```bash
-swift tests/macos-launch-test.swift artifacts/macos/osx-arm64/Fast-Image-Viewer-0.5.0-osx-arm64.zip
+swift tests/macos-launch-test.swift artifacts/macos/osx-arm64/Fast-Image-Viewer-0.5.1-osx-arm64.zip
 ```
 
 `tests/cross-test.sh` 在 .NET 8 上跑视口、滚轮、排序、解码预算、EXIF 映射，以及 PNG、JPEG、BMP、GIF、TIFF 的解码。WPF 窗口和 `ImageSurface` 仍由 Windows 上的 `tests/integration.ps1`、`tests/wheel.ps1` 覆盖。
