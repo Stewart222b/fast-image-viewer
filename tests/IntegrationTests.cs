@@ -586,6 +586,10 @@ namespace FastImageViewer
                 255, 255, 0, 255, 255, 0, 255, 255, 0, 255, 255, 255 };
             var source = BitmapSource.Create(3, 2, 96, 96, PixelFormats.Bgra32, null, pixels, 12);
             source.Freeze();
+            // Label the source rows ABC / DEF. Each pair is a clockwise
+            // rotation followed by the same rotation with a horizontal flip.
+            string[] orders = { "ABCDEF", "CBAFED", "DAEBFC", "ADBECF",
+                                "FEDCBA", "DEFABC", "CFBEAD", "FCEBDA" };
             for (int turns = 0; turns < 4; turns++)
             foreach (bool flip in new[] { false, true })
             {
@@ -597,17 +601,25 @@ namespace FastImageViewer
                 canvas.View.Resize(width * 8, height * 8);
                 canvas.SetImage(source, 3, 2, false, turns, flip);
                 canvas.Zoom(8);
+                // An offscreen visual has no frame pump. Flush the invalidation
+                // from SetImage/Zoom so Render sees the image, not the empty layout.
+                canvas.UpdateLayout();
                 var rendered = new RenderTargetBitmap(width * 8, height * 8, 96, 96, PixelFormats.Pbgra32);
                 rendered.Render(canvas);
                 Check(!canvas.DisplayPixels.IsValueCreated, "rendering materialized the transformed bitmap");
-                byte[] expected = new byte[24], actual = new byte[4];
-                canvas.Bitmap.CopyPixels(expected, width * 4, 0);
+                byte[] copied = new byte[24], actual = new byte[4];
+                canvas.Bitmap.CopyPixels(copied, width * 4, 0);
+                string order = orders[turns * 2 + (flip ? 1 : 0)];
                 for (int y = 0; y < height; y++)
                 for (int x = 0; x < width; x++)
                 {
                     rendered.CopyPixels(new Int32Rect(x * 8 + 4, y * 8 + 4, 1, 1), actual, 4, 0);
-                    for (int channel = 0; channel < 4; channel++)
-                        Check(actual[channel] == expected[(y * width + x) * 4 + channel], "rendered and copied orientations disagree");
+                    int index = y * width + x;
+                    int expected = BitConverter.ToInt32(pixels, (order[index] - 'A') * 4);
+                    int screen = BitConverter.ToInt32(actual, 0), copy = BitConverter.ToInt32(copied, index * 4);
+                    Check(screen == expected && copy == expected, string.Format(
+                        "turns={0} flip={1} pixel=({2},{3}) rendered={4:X8} copied={5:X8} expected={6:X8}",
+                        turns, flip, x, y, screen, copy, expected));
                 }
             }
         }
